@@ -2,7 +2,8 @@ import type { SpeedStatus, Word } from '../db/index';
 import { shuffleArray } from './utils';
 
 export type SpeedDirection = 'thai-to-cn' | 'cn-to-thai';
-export type SpeedOrder = 'original' | 'random';
+// draw = 随机速刷：整串顺序不预先定，每张现抽。
+export type SpeedOrder = 'reverse' | 'original' | 'random' | 'draw';
 // 速刷状态的取值直接以表定义为准，页面、会话、库里是同一套字面量，不存在第二份真相。
 export type SpeedMark = SpeedStatus['status'];
 export type SpeedScope = 'all' | 'unknown' | 'unpracticed';
@@ -33,6 +34,14 @@ export const SCOPE_OPTIONS: { scope: SpeedScope; label: string }[] = [
   { scope: 'unpracticed', label: '未练习' },
 ];
 
+// 四种顺序的文案就是设置页那四个 chip 的字，摘要行也复用同一份，不写第二套名字。
+export const ORDER_OPTIONS: { order: SpeedOrder; label: string }[] = [
+  { order: 'reverse', label: '倒序' },
+  { order: 'original', label: '正序' },
+  { order: 'random', label: '随机' },
+  { order: 'draw', label: '随机速刷' },
+];
+
 // 长期保存的速刷状态，按词 id 索引。缺项就是「未练习」，不额外存一份 null。
 export type SpeedStatusMap = Map<number, SpeedMark>;
 
@@ -45,6 +54,8 @@ export interface SpeedScopeOption {
 export interface SpeedSession {
   settings: SpeedSettings;
   cards: Word[];
+  // 随机速刷专用：还没抽到的词。其余三种模式恒为空，序列一开始就定完了。
+  pending: Word[];
   index: number;
   // 本轮是否翻出过答案：认识/不认识只在此之后可用，也是「浏览」的计数时机。
   revealed: boolean;
@@ -60,6 +71,8 @@ export interface SpeedCategory {
 // 上次刷到哪：整串 id 一起记，随机顺序才能原样续上；几千个 id 也就几十 KB。
 export interface SpeedProgressRecord {
   ids: number[];
+  // 只有随机速刷会写：本轮还没抽到的词。抽过的照原序记在 ids 里，两者合起来才是整串。
+  rest?: number[];
   index: number;
   settings: SpeedSettings;
   updatedAt: number;
@@ -125,17 +138,41 @@ export function buildScopeOptions(words: Word[], statuses: SpeedStatusMap): Spee
   }));
 }
 
+// 正序/倒序/随机都在开始时把整串定完（随机只摇一次），随机速刷返回空串、另行现抽。
+// 排序只作用在传进来的筛选结果上：范围与标签的过滤都发生在调用方。
+function sequenceOf(words: Word[], order: SpeedOrder): Word[] {
+  if (order === 'random') return shuffleArray(words);
+  if (order === 'reverse') return [...words].reverse();
+  if (order === 'draw') return [];
+  return [...words];
+}
+
 // 序列只在开始时生成一次，切卡不再重排，随机才不会重复也不会漏词。
 export function createSession(words: Word[], settings: SpeedSettings): SpeedSession {
   const picked = filterByCategory(words, settings.category);
-  return {
+  const session: SpeedSession = {
     settings: { ...settings },
-    cards: settings.order === 'random' ? shuffleArray(picked) : picked,
+    cards: sequenceOf(picked, settings.order),
+    pending: settings.order === 'draw' ? [...picked] : [],
     index: 0,
     revealed: false,
     viewed: new Set(),
     marks: new Map(),
   };
+  // 随机速刷开局只抽第一张，其余留在待抽池里，走到哪张才抽哪张。
+  if (settings.order === 'draw') drawNext(session);
+  return session;
+}
+
+// 一张一张现抽：抽中即从待抽池移除，所以同一轮里既不重复审过的词，也不会漏词。
+// 池子按筛选顺序摆着，抽之前不打乱整串，本轮顺序才是「没提前定过」的。
+export function drawNext(session: SpeedSession): boolean {
+  if (session.pending.length === 0) return false;
+  const at = Math.floor(Math.random() * session.pending.length);
+  session.cards.push(session.pending.splice(at, 1)[0]);
+  session.index = session.cards.length - 1;
+  session.revealed = false;
+  return true;
 }
 
 // 分类/范围/顺序决定序列本身，方向和自动跳只改卡面与节奏，所以只有前三项一致才谈得上「接着刷」。
@@ -145,6 +182,7 @@ export function isSameSequence(a: SpeedSettings, b: SpeedSettings): boolean {
 
 // 恢复的是上次那一串，不重新生成：重摇一次等于换了词单，位置也就白记了。
 // 中途删掉的词直接跳过，其余保持原顺序；本轮统计从零起，计分口径与新建会话一致。
+// 随机速刷额外带回待抽池（record.rest）：已经抽过的那几张照原序接上，没抽的仍然现抽。
 export function restoreSession(words: Word[], record: SpeedProgressRecord, settings: SpeedSettings): SpeedSession | null {
   if (!isSameSequence(record.settings, settings)) return null;
   const byId = new Map<number, Word>();
@@ -159,7 +197,10 @@ export function restoreSession(words: Word[], record: SpeedProgressRecord, setti
     cards.push(word);
     origin.push(pos);
   });
-  if (cards.length === 0) return null;
+  const pending = (record.rest ?? []).map(id => byId.get(id)).filter((word): word is Word => word !== undefined);
+  const session: SpeedSession = { settings: { ...settings }, cards, pending, index: 0, revealed: false, viewed: new Set(), marks: new Map() };
+  // 抽过的那几张可能全被删了，但池子里还有词没抽——那就接着从池子里抽一张。
+  if (cards.length === 0) return drawNext(session) ? session : null;
   const anchor = Math.min(Math.max(Math.floor(record.index), 0), record.ids.length - 1);
   // 上次那张可能已被删：往后找第一张还在的，整串都没了才停在最后一张。
   let index = cards.length - 1;
@@ -169,7 +210,8 @@ export function restoreSession(words: Word[], record: SpeedProgressRecord, setti
       break;
     }
   }
-  return { settings: { ...settings }, cards, index, revealed: false, viewed: new Set(), marks: new Map() };
+  session.index = index;
+  return session;
 }
 
 export function currentCard(session: SpeedSession): Word | undefined {
@@ -180,8 +222,15 @@ export function isFirstCard(session: SpeedSession): boolean {
   return session.index === 0;
 }
 
+// 本轮一共几张：随机速刷只物化到当前这张，剩下没抽的还压在待抽池里，加起来才是整串。
+// 计数在抽卡前后都不变，进度条和「第 n / N 张」才不会乱跳。
+export function totalOf(session: SpeedSession): number {
+  return session.cards.length + session.pending.length;
+}
+
+// 随机速刷要池子空了、又停在最后一张，才算真的刷到本轮结尾。
 export function isLastCard(session: SpeedSession): boolean {
-  return session.index >= session.cards.length - 1;
+  return session.index >= session.cards.length - 1 && session.pending.length === 0;
 }
 
 export function positionOf(session: SpeedSession): number {
@@ -204,7 +253,10 @@ function goTo(session: SpeedSession, index: number): boolean {
   return true;
 }
 
+// 往后翻：随机速刷的下一张此刻还不存在，现场抽一张接在序列末尾；
+// 往回看过再翻回来时词已经在串里，直接走原位置，不会二次抽取。
 export function goNext(session: SpeedSession): boolean {
+  if (session.index + 1 >= session.cards.length) return drawNext(session);
   return goTo(session, session.index + 1);
 }
 
@@ -246,7 +298,7 @@ export function statsOf(session: SpeedSession): SpeedStats {
   }
   const answered = known + unknown;
   return {
-    total: session.cards.length,
+    total: totalOf(session),
     viewed: session.viewed.size,
     known,
     unknown,
@@ -274,12 +326,17 @@ export function restartSession(session: SpeedSession): void {
   resetCounters(session);
 }
 
+// 重新打乱把整串一次定下来：没抽到的也并进序列一起摇，所以摇完就不再有「现抽」的尾巴，
+// 页面那一步会顺手把顺序切成「随机」，让选中的 chip 和这一串对得上。
 export function reshuffleSession(session: SpeedSession): void {
-  session.cards = shuffleArray(session.cards);
+  session.cards = shuffleArray([...session.cards, ...session.pending]);
+  session.pending = [];
   resetCounters(session);
 }
 
+// 只刷不认识是一张全新的固定名单，待抽池一并清空，否则抽完名单还会接上没刷过的词。
 export function keepUnknownOnly(session: SpeedSession): void {
   session.cards = unknownCards(session);
+  session.pending = [];
   resetCounters(session);
 }

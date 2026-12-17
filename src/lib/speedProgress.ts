@@ -24,11 +24,15 @@ function parse(raw: string | null): SpeedProgressRecord | null {
     if (!settings || typeof settings.category !== 'string' || typeof settings.scope !== 'string'
       || typeof settings.direction !== 'string' || typeof settings.order !== 'string'
       || typeof settings.autoAdvance !== 'boolean') return null;
+    // rest 只有随机速刷才写：缺字段、不是数组、是空数组一律当没有待抽的词，
+    // 其余三种模式的记录形状和加这个字段之前一字不差。
+    const rest = Array.isArray(parsed.rest) ? parsed.rest.map(Number).filter(Number.isFinite) : [];
     return {
       ids: parsed.ids.map(Number),
       index: Math.floor(parsed.index),
       settings: settings as SpeedProgressRecord['settings'],
       updatedAt: Number(parsed.updatedAt) || 0,
+      ...(rest.length > 0 ? { rest } : {}),
     };
   } catch {
     return null;

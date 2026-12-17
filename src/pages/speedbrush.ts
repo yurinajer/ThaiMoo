@@ -5,10 +5,10 @@ import { setLeaveGuard } from '../lib/route-guard';
 import { bindSpeakButton, speakButtonHtml } from '../components/card-speak';
 import { clearSpeedProgress, loadSpeedProgress, saveSpeedProgress } from '../lib/speedProgress';
 import {
-  ALL_CATEGORIES, DEFAULT_SETTINGS, SCOPE_OPTIONS, answerText, buildCategoryOptions, buildScopeOptions,
+  ALL_CATEGORIES, DEFAULT_SETTINGS, ORDER_OPTIONS, SCOPE_OPTIONS, answerText, buildCategoryOptions, buildScopeOptions,
   canMark, cardKey, createSession, currentCard, filterByCategory, filterByScope, frontText,
   goNext, goPrev, isFirstCard, isLastCard, keepUnknownOnly, markOf, positionOf,
-  restartSession, reshuffleSession, restoreSession, revealCard, setMark, statsOf, unknownCards,
+  restartSession, reshuffleSession, restoreSession, revealCard, setMark, statsOf, totalOf, unknownCards,
   type SpeedDirection, type SpeedMark, type SpeedOrder, type SpeedProgressRecord, type SpeedScope,
   type SpeedSession, type SpeedSettings, type SpeedStatusMap,
 } from '../lib/speedbrush';
@@ -61,7 +61,9 @@ function armGuard(): void {
   }
 }
 
-// 进度记的是整串 id 加当前下标：重新摇一次就不是同一份词单了，位置也就无从对起。
+// 进度记的是抽过的 id 加当前下标：重新摇一次就不是同一份词单了，位置也就无从对起。
+// 随机速刷的整串顺序没定过，所以还得把没抽到的那批 id 一起记下（rest），
+// 接着刷才是同一串词；其余模式待抽池恒空，记录形状和以前完全一样。
 function persistProgress(s: SpeedSession): void {
   const record: SpeedProgressRecord = {
     ids: s.cards.map(word => cardKey(word)),
@@ -69,6 +71,7 @@ function persistProgress(s: SpeedSession): void {
     settings: { ...s.settings },
     updatedAt: Date.now(),
   };
+  if (s.pending.length > 0) record.rest = s.pending.map(word => cardKey(word));
   saveSpeedProgress(record);
   progress = record;
 }
@@ -86,7 +89,7 @@ function resumableSession(): SpeedSession | null {
 function settingsSummary(s: SpeedSettings): string {
   const category = s.category === ALL_CATEGORIES ? '全部标签' : s.category;
   const scope = SCOPE_OPTIONS.find(opt => opt.scope === s.scope)?.label ?? s.scope;
-  const order = s.order === 'random' ? '随机顺序' : '原始顺序';
+  const order = ORDER_OPTIONS.find(opt => opt.order === s.order)?.label ?? s.order;
   const direction = s.direction === 'thai-to-cn' ? '泰→中' : '中→泰';
   return `${category} · ${scope} · ${order} · ${direction}`;
 }
@@ -190,9 +193,10 @@ function renderSetup(container: HTMLElement): void {
       </div>
 
       <div class="section-title">顺序</div>
-      <div class="tabs" id="sb-order">
-        <button class="tab${settings.order === 'original' ? ' active' : ''}" data-order="original">原始顺序</button>
-        <button class="tab${settings.order === 'random' ? ' active' : ''}" data-order="random">随机顺序</button>
+      <div class="chip-group" id="sb-order">
+        ${ORDER_OPTIONS.map(opt => `
+          <button class="chip${opt.order === settings.order ? ' selected' : ''}" data-order="${opt.order}">${opt.label}</button>
+        `).join('')}
       </div>
 
       <div class="section-title">刷词方式</div>
@@ -218,13 +222,14 @@ function renderSetup(container: HTMLElement): void {
   const syncStart = () => {
     const resumable = resumableSession();
     if (resumable) {
-      startBtn.textContent = `继续速刷（第 ${positionOf(resumable)} / ${resumable.cards.length} 张）`;
+      // 随机速刷的 cards 只到当前这张，张数要连没抽的一起算，否则分母会一路变小。
+      startBtn.textContent = `继续速刷（第 ${positionOf(resumable)} / ${totalOf(resumable)} 张）`;
       startBtn.disabled = false;
       zeroBtn.style.display = '';
       hint.textContent = '';
       // 折叠框收起来时也要看得见位置，所以进度写在标题行；展开后再补筛选条件和口径说明，
       // 同一句话不重复两遍。
-      rulesSub.textContent = `上次刷到第 ${positionOf(resumable)} / ${resumable.cards.length} 张`;
+      rulesSub.textContent = `上次刷到第 ${positionOf(resumable)} / ${totalOf(resumable)} 张`;
       resumeBox.innerHTML = `
         <div class="speed-resume">
           <div class="speed-resume-meta">${escapeHtml(settingsSummary(resumable.settings))}</div>
@@ -276,11 +281,11 @@ function renderSetup(container: HTMLElement): void {
     });
   });
 
-  container.querySelectorAll('#sb-order .tab').forEach(tab => {
-    tab.addEventListener('click', () => {
-      container.querySelectorAll('#sb-order .tab').forEach(other => other.classList.remove('active'));
-      tab.classList.add('active');
-      settings = { ...settings, order: tab.getAttribute('data-order') as SpeedOrder };
+  container.querySelectorAll('#sb-order .chip').forEach(chip => {
+    chip.addEventListener('click', () => {
+      container.querySelectorAll('#sb-order .chip').forEach(other => other.classList.remove('selected'));
+      chip.classList.add('selected');
+      settings = { ...settings, order: chip.getAttribute('data-order') as SpeedOrder };
       // 顺序一改，上次那串的位置就不再是同一个位置了。
       syncStart();
     });
@@ -505,8 +510,8 @@ function mountBrushing(container: HTMLElement, s: SpeedSession): void {
     const card = currentCard(s)!;
     flipped = false;
     speakBound = false;
-    header.querySelector('#sb-pos')!.textContent = `${positionOf(s)} / ${s.cards.length}`;
-    const percent = Math.round(((s.index + 1) / s.cards.length) * 100);
+    header.querySelector('#sb-pos')!.textContent = `${positionOf(s)} / ${totalOf(s)}`;
+    const percent = Math.round(((s.index + 1) / totalOf(s)) * 100);
     content.innerHTML = `
       <div class="progress-bar"><div class="progress-fill" style="width:${percent}%"></div></div>
       <div class="speed-stats" id="sb-stats">${statsLine(s)}</div>

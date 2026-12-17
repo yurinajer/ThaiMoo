@@ -106,6 +106,22 @@ const mk = (n, tag, tags = ['速刷']) => Array.from({ length: n }, (_, i) => ({
 // 纯逻辑用例要带主键的对象：统计按 id 记，缺 id 的多张卡会并成同一个键。
 const deck = (n, tag) => mk(n, tag, [tag]).map((word, i) => ({ ...word, id: i + 1 }));
 
+// 受控随机：抽词路径全靠 Math.random，测试里把它换成预设序列，
+// 抽出来的顺序就能复现，还能数出「抽一张用几次随机数」来证明整串顺序没有提前定下来。
+const REAL_RANDOM = Math.random;
+function startRandom(values) {
+  const state = { calls: 0 };
+  Math.random = () => {
+    const v = state.calls < values.length ? values[state.calls] : 0;
+    state.calls++;
+    return v;
+  };
+  return state;
+}
+function stopRandom() {
+  Math.random = REAL_RANDOM;
+}
+
 async function main() {
   const server = await createServer({
     configFile: false,
@@ -129,11 +145,11 @@ async function main() {
   }
 
   const {
-    ALL_CATEGORIES, DEFAULT_SETTINGS, SCOPE_OPTIONS, buildCategoryOptions, buildScopeOptions,
+    ALL_CATEGORIES, DEFAULT_SETTINGS, ORDER_OPTIONS, SCOPE_OPTIONS, buildCategoryOptions, buildScopeOptions,
     createSession, currentCard, filterByCategory, filterByScope, isFirstCard, isLastCard,
     positionOf, revealCard, goNext, goPrev, canMark, setMark, markOf, unknownCards, statsOf,
     frontText, answerText, restartSession, reshuffleSession, keepUnknownOnly, cardKey,
-    isSameSequence, restoreSession,
+    isSameSequence, restoreSession, totalOf, drawNext,
   } = sb;
   const { loadSpeedProgress, saveSpeedProgress, clearSpeedProgress } = speedProgress;
 
@@ -211,11 +227,50 @@ async function main() {
   check('泰→中 正面泰文、背面中文', frontText(words[0], 'thai-to-cn') === 'สวัสดี' && answerText(words[0], 'thai-to-cn') === '你好');
   check('中→泰 正面中文、背面泰文', frontText(words[0], 'cn-to-thai') === '你好' && answerText(words[0], 'cn-to-thai') === 'สวัสดี');
 
-  // ---------- 4. 顺序：原始一次成型，随机不重不漏 ----------
+  // ---------- 4. 顺序：四种模式各自成型，随机与随机速刷都不重不漏 ----------
   check('默认设置就是裁定口径', json(DEFAULT_SETTINGS) === json(WANT_DEFAULTS), json(DEFAULT_SETTINGS));
+  check('默认顺序仍是正序（本轮不改动默认）', DEFAULT_SETTINGS.order === 'original');
+  check('顺序选项就四个：倒序 / 正序 / 随机 / 随机速刷',
+    json(ORDER_OPTIONS.map(o => o.order)) === json(['reverse', 'original', 'random', 'draw'])
+    && json(ORDER_OPTIONS.map(o => o.label)) === json(['倒序', '正序', '随机', '随机速刷']),
+    json(ORDER_OPTIONS));
+  check('默认顺序在这四个选项里', ORDER_OPTIONS.some(o => o.order === DEFAULT_SETTINGS.order));
   const raw = Array.from({ length: 30 }, (_, i) => ({ id: i + 1, thai: `ท${i}`, meaning: `义${i}`, toneMark: 'mid', pos: '', example: '', note: '', tags: ['原始'] }));
+  const ids30 = raw.map(w => w.id);
   const original = createSession(raw, { ...DEFAULT_SETTINGS });
   check('原始顺序 = 传入词表顺序', json(original.cards.map(w => w.id)) === json(raw.map(w => w.id)));
+
+  // 4.1 正序 / 倒序：都走词库原始顺序的两端，一次排完
+  const forward = createSession(raw, { ...DEFAULT_SETTINGS, order: 'original' });
+  check('正序从前往后，整串一次排好且没有待抽尾巴',
+    json(forward.cards.map(w => w.id)) === json(ids30) && totalOf(forward) === 30 && forward.pending.length === 0);
+  const backward = createSession(raw, { ...DEFAULT_SETTINGS, order: 'reverse' });
+  check('倒序从后往前，就是同一批词整个反过来',
+    json(backward.cards.map(w => w.id)) === json([...ids30].reverse()) && totalOf(backward) === 30 && backward.pending.length === 0);
+  check('倒序排的是副本，词库原表顺序不动', json(raw.map(w => w.id)) === json(ids30));
+  {
+    const back = createSession(raw, { ...DEFAULT_SETTINGS, order: 'reverse' });
+    const fwd = createSession(raw, { ...DEFAULT_SETTINGS, order: 'original' });
+    let backSteps = 0;
+    while (goNext(back)) backSteps++;
+    let fwdSteps = 0;
+    while (goNext(fwd)) fwdSteps++;
+    check('倒序连点「下一张」29 步走到头，停在入库第一张',
+      backSteps === 29 && isLastCard(back) && currentCard(back).id === 1, `${backSteps} 步 / 当前 ${currentCard(back)?.id}`);
+    check('正序同样 29 步走到头，停在入库最后一张',
+      fwdSteps === 29 && isLastCard(fwd) && currentCard(fwd).id === 30, `${fwdSteps} 步 / 当前 ${currentCard(fwd)?.id}`);
+    check('正序倒序都是本轮内固定：回看再往前仍是同一串', (() => {
+      const before = json(back.cards.map(w => w.id));
+      goPrev(back);
+      goPrev(back);
+      goNext(back);
+      goNext(back);
+      // 倒序走到头停在入库第一张（id 1），来回翻不改变序列也不追加词。
+      return before === json(back.cards.map(w => w.id)) && back.index === 29 && currentCard(back).id === 1;
+    })());
+  }
+
+  // 4.2 随机：开始时摇定整串，之后不再摇
   const random = createSession(raw, { ...DEFAULT_SETTINGS, order: 'random' });
   check('随机顺序张数不变', random.cards.length === 30, `实际 ${random.cards.length}`);
   check('随机不出现重复单词', new Set(random.cards.map(w => w.id)).size === 30);
@@ -223,6 +278,155 @@ async function main() {
     json([...random.cards.map(w => w.id)].sort((a, b) => a - b)) === json(raw.map(w => w.id)));
   check('随机只在开始时生成一次：连查 currentCard 不漂移',
     currentCard(random) === currentCard(random) && json(random.cards.map(w => w.id)) === json(random.cards.map(w => w.id)));
+  check('随机整串开局定完：切十张卡一次随机都不再消耗，序列一字不变', (() => {
+    const snapshot = json(random.cards.map(w => w.id));
+    const state = startRandom([]);
+    for (let i = 0; i < 10; i++) goNext(random);
+    const used = state.calls;
+    stopRandom();
+    return used === 0 && snapshot === json(random.cards.map(w => w.id));
+  })());
+  check('随机会话开局就把整串摇出来，没有待抽池', random.pending.length === 0 && totalOf(random) === 30);
+
+  // 4.3 随机速刷：一张一张现抽，抽完不重不漏
+  {
+    // 每次都取剩余池的最前一张（0）→ 抽出来正好等于入库顺序，可逐张核对。
+    const state = startRandom(new Array(40).fill(0));
+    const s = createSession(raw, { ...DEFAULT_SETTINGS, order: 'draw' });
+    const afterCreate = s.cards.length;
+    const pendingAfterCreate = s.pending.length;
+    const callsAfterCreate = state.calls;
+    const head = currentCard(s)?.id;
+    let steps = 0;
+    while (goNext(s)) steps++;
+    const drawn = s.cards.map(w => w.id);
+    const results = {
+      afterCreate, pendingAfterCreate, callsAfterCreate, head, steps,
+      drawn: json(drawn), pendingLeft: s.pending.length, total: totalOf(s), last: isLastCard(s), calls: state.calls,
+    };
+    stopRandom();
+    check('随机速刷开局只抽出第一张，其余全留在待抽池',
+      results.afterCreate === 1 && results.pendingAfterCreate === 29 && results.head === 1,
+      json({ cards: results.afterCreate, pending: results.pendingAfterCreate }));
+    check('随机速刷没有提前固定整轮顺序：建会话只消耗一次随机数（预先摇整串会是 29 次）',
+      results.callsAfterCreate === 1, `实际 ${results.callsAfterCreate} 次`);
+    check('随机速刷每走一张才现抽一张：整轮 30 张正好消耗 30 次随机数',
+      results.steps === 29 && results.calls === 30, `${results.steps} 步 / ${results.calls} 次`);
+    check('随机速刷抽完不漏词、顺序就是逐张抽取的结果', results.drawn === json(ids30), results.drawn);
+    check('随机速刷抽完待抽池清空，本轮张数仍是整批 30',
+      results.pendingLeft === 0 && results.total === 30 && statsOf(s).total === 30, json({ pending: results.pendingLeft, total: results.total }));
+    check('随机速刷要抽满整串才算走到最后一张', results.last === true);
+  }
+  {
+    // 每次抽剩余池的最后一张（0.999）→ 抽出来的顺序正好是入库顺序的倒序，证明抽的是「剩下的」而不是整串重排。
+    const state = startRandom(new Array(40).fill(0.999));
+    const s = createSession(raw, { ...DEFAULT_SETTINGS, order: 'draw' });
+    while (goNext(s)) { /* 抽干 */ }
+    const drawn = json(s.cards.map(w => w.id));
+    stopRandom();
+    check('随机速刷每次都从「尚未练习」的那批里抽', drawn === json([...ids30].reverse()), drawn);
+  }
+  {
+    const state = startRandom(new Array(40).fill(0.5));
+    const s = createSession(raw, { ...DEFAULT_SETTINGS, order: 'draw' });
+    let ok = true;
+    for (let i = 0; i < 30; i++) {
+      const union = [...s.cards, ...s.pending].map(w => w.id);
+      const overlap = s.cards.filter(card => s.pending.some(p => p.id === card.id)).length;
+      ok = ok && overlap === 0 && new Set(union).size === 30;
+      goNext(s);
+    }
+    const calls = state.calls;
+    stopRandom();
+    check('随机速刷每张都满足「已抽 ∪ 待抽 = 整批、两侧无交集」，所以不重也不漏', ok, `消耗 ${calls} 次`);
+  }
+  {
+    // 回看再往前翻：词已经在串里，不该又抽一张新的。
+    const state = startRandom(new Array(40).fill(0.5));
+    const s = createSession(deck(6, 'R'), { ...DEFAULT_SETTINGS, order: 'draw' });
+    goNext(s);
+    goNext(s);
+    const seq = json(s.cards.map(w => w.id));
+    const pendingBefore = s.pending.length;
+    const callsBefore = state.calls;
+    goPrev(s);
+    const stepped = goNext(s);
+    const results = { seq: json(s.cards.map(w => w.id)), pending: s.pending.length, index: s.index, extra: state.calls - callsBefore, stepped };
+    stopRandom();
+    check('随机速刷回看后再往前翻走的是已抽出的那张，不再二次抽取',
+      results.stepped === true && results.seq === seq && results.pending === pendingBefore && results.index === 2 && results.extra === 0,
+      json(results));
+  }
+  {
+    // 中途退出、下一轮重新开始：允许重新随机，只要本轮不重不漏。
+    const first = createSession(raw, { ...DEFAULT_SETTINGS, order: 'draw' });
+    for (let i = 0; i < 8; i++) goNext(first);
+    const second = createSession(raw, { ...DEFAULT_SETTINGS, order: 'draw' });
+    check('随机速刷中途退出后重新开始就是新的一串：两轮各自都能抽满整批',
+      totalOf(second) === 30 && new Set(second.cards.map(w => w.id)).size === 1 && second.pending.length === 29);
+    check('随机速刷的待抽池是副本，抽词不会改动传进来的筛选结果', json(raw.map(w => w.id)) === json(ids30));
+  }
+
+  // 4.4 空列表与只有一个词
+  for (const order of ['reverse', 'original', 'random', 'draw']) {
+    const empty = createSession([], { ...DEFAULT_SETTINGS, order });
+    check(`${order}：空词表建会话不崩，翻卡与下一张一律 false、进度 0`,
+      empty.cards.length === 0 && empty.pending.length === 0 && totalOf(empty) === 0 &&
+      positionOf(empty) === 0 && currentCard(empty) === undefined && revealCard(empty) === false &&
+      goNext(empty) === false && goPrev(empty) === false && canMark(empty) === false &&
+      isLastCard(empty) === true && statsOf(empty).total === 0 && statsOf(empty).answered === 0,
+      json({ cards: empty.cards.length, pending: empty.pending.length, pos: positionOf(empty) }));
+    const state = startRandom(new Array(8).fill(0.5));
+    const single = createSession(deck(1, 'G'), { ...DEFAULT_SETTINGS, order });
+    const ids = single.cards.map(w => w.id);
+    const moved = goNext(single);
+    const res = { ids: json(ids), pending: single.pending.length, last: isLastCard(single), moved, total: totalOf(single), pos: positionOf(single) };
+    stopRandom();
+    check(`${order}：只有一个词时本轮就这一张，翻面即结束`,
+      res.ids === json([1]) && res.pending === 0 && res.moved === false && res.last === true &&
+      res.total === 1 && res.pos === 1, json(res));
+  }
+
+  // 4.5 四种顺序 × 范围 / 标签 / 方向：排序只作用在当前筛选结果这一批上
+  {
+    const orders = ['reverse', 'original', 'random', 'draw'];
+    // words 五个词：问候=[1,2]、餐饮=[3,4]；2 判过不认识，3 判过认识，1/4/5 没进过状态表。
+    const marks = new Map([[2, 'unknown'], [3, 'known']]);
+    const sortedIds = ids => json([...ids].sort((a, b) => a - b));
+    // 走完一整轮：返回本轮出现过的 id、收尾时剩几张没抽、以及本轮张数。
+    const runRound = (pool, settings) => {
+      const state = startRandom(new Array(pool.length * 4 + 4).fill(0.5));
+      try {
+        const s = createSession(pool, settings);
+        // 从第一张一路「下一张」走到本轮结尾：走完出现的 id 就是本轮的序列。
+        const ids = currentCard(s) ? [currentCard(s).id] : [];
+        while (goNext(s)) ids.push(currentCard(s).id);
+        return { ids, pending: s.pending.length, total: totalOf(s) };
+      } finally {
+        stopRandom();
+      }
+    };
+    const unknownPool = filterByScope(words, 'unknown', marks);
+    const unpracticedPool = filterByScope(words, 'unpracticed', marks);
+    for (const order of orders) {
+      const u = runRound(unknownPool, { ...DEFAULT_SETTINGS, order, scope: 'unknown' });
+      check(`${order}：「不认识」范围整轮正好是筛出的那一个词`,
+        u.total === 1 && sortedIds(u.ids) === json([2]) && new Set(u.ids).size === 1 && u.pending === 0, json(u.ids));
+      const p = runRound(unpracticedPool, { ...DEFAULT_SETTINGS, order, scope: 'unpracticed' });
+      check(`${order}：「未练习」范围一轮刷完 3 个词，不重不漏`,
+        p.total === 3 && sortedIds(p.ids) === json([1, 4, 5]) && new Set(p.ids).size === 3, json(p.ids));
+      const c = runRound(words, { ...DEFAULT_SETTINGS, order, category: '问候' });
+      check(`${order}：标签筛选只刷带该标签的词`,
+        c.total === 2 && sortedIds(c.ids) === json([1, 2]), json(c.ids));
+      const combo = runRound(filterByScope(words, 'unpracticed', marks), { ...DEFAULT_SETTINGS, order, category: '餐饮', scope: 'unpracticed' });
+      check(`${order}：标签与范围同时生效，排序只作用在交集上`,
+        combo.total === 1 && sortedIds(combo.ids) === json([4]) && combo.pending === 0, json(combo.ids));
+      const thai = runRound(unpracticedPool, { ...DEFAULT_SETTINGS, order, direction: 'thai-to-cn' });
+      const cn = runRound(unpracticedPool, { ...DEFAULT_SETTINGS, order, direction: 'cn-to-thai' });
+      check(`${order}：换练习方向不改本轮序列`, json(thai.ids) === json(cn.ids), `${json(thai.ids)} vs ${json(cn.ids)}`);
+    }
+  }
+
   check('会话里的设置是副本，外部改动不影响本轮', (() => {
     const preset = { ...DEFAULT_SETTINGS };
     const s = createSession(raw, preset);
@@ -327,6 +531,45 @@ async function main() {
   }
   check('全部答认识时不认识名单为空（页面据此禁用「只刷不认识」）',
     unknownCards(allKnown).length === 0 && statsOf(allKnown).unknown === 0 && statsOf(allKnown).knownRate === 100);
+  {
+    // 随机速刷走结束页那三个按钮：名单和位置都要收得住，不能又冒出没抽过的词。
+    const state = startRandom(new Array(60).fill(0.5));
+    try {
+      const d = createSession(deck(12, 'H'), { ...DEFAULT_SETTINGS, order: 'draw' });
+      for (let i = 0; i < 5; i++) {
+        revealCard(d);
+        setMark(d, i % 2 === 0 ? 'unknown' : 'known');
+        goNext(d);
+      }
+      revealCard(d);
+      setMark(d, 'unknown');
+      const unknownCount = statsOf(d).unknown;
+      check('随机速刷中途本轮张数恒等于整批 12 张（含没抽的），已抽的六张互不重复',
+        totalOf(d) === 12 && d.cards.length === 6 && d.pending.length === 6 &&
+        new Set(d.cards.map(w => w.id)).size === 6 && statsOf(d).answered === 6,
+        json({ cards: d.cards.length, pending: d.pending.length, answered: statsOf(d).answered }));
+      keepUnknownOnly(d);
+      check('随机速刷「只刷不认识」只留名单那几张，待抽池清空不会又接上没刷过的词',
+        d.pending.length === 0 && totalOf(d) === unknownCount && d.cards.length === unknownCount,
+        json({ cards: d.cards.length, pending: d.pending.length, unknown: unknownCount }));
+      const g = createSession(deck(12, 'K'), { ...DEFAULT_SETTINGS, order: 'draw' });
+      for (let i = 0; i < 5; i++) goNext(g);
+      const drawn = json(g.cards.map(w => w.id));
+      restartSession(g);
+      check('随机速刷「从头开始」只挪位置：已抽的按原序重来，没抽的仍留在池里',
+        g.index === 0 && json(g.cards.map(w => w.id)) === drawn && g.cards.length === 6 &&
+        g.pending.length === 6 && totalOf(g) === 12 && statsOf(g).viewed === 0, json(g.cards.map(w => w.id)));
+      const e = createSession(deck(12, 'I'), { ...DEFAULT_SETTINGS, order: 'draw' });
+      goNext(e);
+      const beforeShuffle = totalOf(e);
+      reshuffleSession(e);
+      check('随机速刷「重新打乱」把没抽的一起并进序列，摇完整串不再现抽',
+        e.pending.length === 0 && totalOf(e) === beforeShuffle && e.cards.length === 12 &&
+        new Set(e.cards.map(w => w.id)).size === 12, json({ cards: e.cards.length, pending: e.pending.length }));
+    } finally {
+      stopRandom();
+    }
+  }
 
   // ---------- 8. 数据隔离：跑完整一轮，五表逐字节不变 ----------
   await race(vocab.importWords(mk(4, '隔离')), 'seed 1');
@@ -386,6 +629,22 @@ async function main() {
   reshuffleSession(session);
   goPrev(session);
   goNext(session);
+
+  // 四种顺序各刷完整一轮（含新增的倒序与随机速刷），纯逻辑层照样一个字都不写库。
+  const libraryIds = json([...library.map(w => w.id)].sort((x, y) => x - y));
+  for (const order of ['reverse', 'original', 'random', 'draw']) {
+    const s8 = createSession(library, { ...DEFAULT_SETTINGS, order });
+    for (let i = 0; i < 20; i++) {
+      revealCard(s8);
+      setMark(s8, 'known');
+      if (!goNext(s8)) break;
+    }
+    const st8 = statsOf(s8);
+    check(`${order}：整轮正好覆盖词库这 4 个词，作答只记在会话内存里`,
+      json([...new Set(s8.cards.map(w => w.id))].sort((x, y) => x - y)) === libraryIds &&
+      st8.answered === library.length && st8.viewed === library.length && st8.total === library.length,
+      json({ ids: s8.cards.map(w => w.id), ...st8 }));
+  }
 
   const after = await snapshot();
   const a = JSON.parse(after);
@@ -759,6 +1018,86 @@ async function main() {
     })());
   }
 
+  // 13.4b 随机速刷的接续：抽过的照原序接上，没抽的回到待抽池继续一张一张现抽。
+  {
+    const drawSettings = { ...DEFAULT_SETTINGS, order: 'draw' };
+    const drawRec = (ids, rest, index) => ({ ids, index, settings: drawSettings, updatedAt: 1700000000000, rest });
+    const drawnBack = () => restoreSession(deckP, drawRec([3, 1], [2, 4, 5, 6, 7, 8, 9, 10], 1), drawSettings);
+    const r = drawnBack();
+    check('随机速刷接续：抽过的两张按原序排好，停在上次那张（第 2 / 10 张）',
+      r !== null && json(r.cards.map(w => w.id)) === json([3, 1]) && r.index === 1
+      && currentCard(r).id === 1 && positionOf(r) === 2,
+      r && json({ cards: r.cards.map(w => w.id), index: r.index, pos: positionOf(r) }));
+    check('随机速刷接续：没抽的八张回到待抽池，本轮张数连池子一起算仍是 10',
+      r !== null && json(r.pending.map(w => w.id)) === json([2, 4, 5, 6, 7, 8, 9, 10])
+      && totalOf(r) === 10 && statsOf(r).total === 10,
+      r && json({ pending: r.pending.map(w => w.id), total: totalOf(r) }));
+    check('随机速刷接续后本轮统计同样从零起，与新建会话一个口径',
+      r !== null && statsOf(r).viewed === 0 && statsOf(r).answered === 0 && canMark(r) === false);
+    check('随机速刷接续后还是现抽：走一张只消耗一次随机数，池子同步少一个', (() => {
+      const back = drawnBack();
+      const state = startRandom([0.5, 0.5, 0.5, 0.5]);
+      try {
+        const before = back.pending.length;
+        const moved = goNext(back);
+        return moved === true && back.cards.length === 3 && back.pending.length === before - 1
+          && positionOf(back) === 3 && totalOf(back) === 10 && state.calls === 1;
+      } finally {
+        stopRandom();
+      }
+    })());
+    check('随机速刷接续抽到完：十个词一个不多一个不少，中途也不重', (() => {
+      const back = drawnBack();
+      const state = startRandom(new Array(20).fill(0.4));
+      try {
+        const seen = back.cards.map(w => w.id);
+        let overlap = 0;
+        while (goNext(back)) {
+          seen.push(currentCard(back).id);
+          overlap += back.cards.filter(card => back.pending.some(p => p.id === card.id)).length;
+        }
+        return seen.length === 10 && new Set(seen).size === 10 && overlap === 0 && back.pending.length === 0 && isLastCard(back);
+      } finally {
+        stopRandom();
+      }
+    })());
+    check('随机速刷接续不重摇：已抽过的词不会又被抽到（抽完顺序仍是先 3 后 1 再补）', (() => {
+      const back = drawnBack();
+      const state = startRandom(new Array(20).fill(0));
+      try {
+        while (goNext(back)) { /* 抽干 */ }
+        return json(back.cards.map(w => w.id)) === json([3, 1, 2, 4, 5, 6, 7, 8, 9, 10]);
+      } finally {
+        stopRandom();
+      }
+    })());
+    check('待抽池里被删掉的词不会回来，本轮张数跟着缩小', (() => {
+      const back = restoreSession(deckP.filter(w => w.id !== 4 && w.id !== 9),
+        drawRec([3, 1], [2, 4, 5, 6, 7, 8, 9, 10], 1), drawSettings);
+      return back !== null && json(back.pending.map(w => w.id)) === json([2, 5, 6, 7, 8, 10]) && totalOf(back) === 8;
+    })());
+    check('抽过的那几张全被删了：从待抽池现抽一张接着刷，而不是判定「没进度」', (() => {
+      const back = restoreSession(deckP.filter(w => ![3, 1].includes(w.id)), drawRec([3, 1], [5, 8], 1), drawSettings);
+      return back !== null && back.cards.length === 1 && [5, 8].includes(currentCard(back).id)
+        && back.pending.length === 1 && totalOf(back) === 2 && positionOf(back) === 1 && isLastCard(back) === false;
+    })());
+    check('抽过的和没抽的全被删了：返回 null，让页面从头开始',
+      restoreSession([], drawRec([3, 1], [5, 8], 1), drawSettings) === null
+      && restoreSession(deckP, drawRec([91, 92], [93], 0), drawSettings) === null);
+    check('随机速刷的记录缺 rest 字段也只是少刷几张：不崩、不造词、位置仍合法', (() => {
+      const back = restoreSession(deckP, { ids: [3, 1], index: 1, settings: drawSettings, updatedAt: 1 }, drawSettings);
+      return back !== null && json(back.cards.map(w => w.id)) === json([3, 1])
+        && back.pending.length === 0 && totalOf(back) === 2 && back.index === 1
+        && isLastCard(back) === true && goNext(back) === false;
+    })());
+    check('随机速刷的位置不会接到别的顺序模式上（四种顺序各一例）', [
+      restoreSession(deckP, drawRec([3, 1], [2, 4], 1), { ...DEFAULT_SETTINGS, order: 'original' }),
+      restoreSession(deckP, drawRec([3, 1], [2, 4], 1), { ...DEFAULT_SETTINGS, order: 'reverse' }),
+      restoreSession(deckP, drawRec([3, 1], [2, 4], 1), { ...DEFAULT_SETTINGS, order: 'random' }),
+      restoreSession(deckP, recOf(ids10, 3), drawSettings),
+    ].every(r2 => r2 === null));
+  }
+
   // 13.5 存取层：只认 localStorage，坏数据一律当「没有进度」。
   const STORAGE_KEY = 'thailearn.speedbrush.progress';
   // 假存储只在测试进程内挂在这一份键名上；测完直接摘掉，Node 自带的 localStorage 本身也是空的。
@@ -795,6 +1134,28 @@ async function main() {
       json(Object.keys(loadSpeedProgress())));
     clearSpeedProgress();
     check('清空后读到 null（刷完整串就没有位置可续）', loadSpeedProgress() === null);
+
+    // 随机速刷多一个 rest：只存「还没抽到的是哪些词」，不存抽的顺序。
+    const drawRecord = { ids: [3, 1], index: 1, settings: { ...DEFAULT_SETTINGS, order: 'draw' }, updatedAt: 5, rest: [2, 4, 5] };
+    saveSpeedProgress(drawRecord);
+    check('随机速刷的待抽 id 随进度一起存，读回来一字不变',
+      json(loadSpeedProgress()) === json(drawRecord), json(loadSpeedProgress()));
+    check('待抽池仍然只占同一个键，不另开一份本地数据',
+      json([...store.keys()]) === json([STORAGE_KEY]), json([...store.keys()]));
+    check('rest 也只记 id，不带词的正文',
+      json(loadSpeedProgress().rest) === json([2, 4, 5]), json(loadSpeedProgress().rest));
+    globalThis.localStorage.setItem(STORAGE_KEY, json({ ids: [1], index: 0, settings: DEFAULT_SETTINGS, updatedAt: 1, rest: '234' }));
+    check('rest 类型不对就当没有待抽的词，接续本身不受影响', (() => {
+      const back = loadSpeedProgress();
+      return back !== null && !('rest' in back) && json(back.ids) === json([1]);
+    })(), json(loadSpeedProgress()));
+    globalThis.localStorage.setItem(STORAGE_KEY, json({ ids: [1], index: 0, settings: DEFAULT_SETTINGS, updatedAt: 1, rest: [] }));
+    check('空 rest 不进记录，其余三种模式的记录形状和以前一样', !('rest' in loadSpeedProgress()),
+      json(Object.keys(loadSpeedProgress())));
+    globalThis.localStorage.setItem(STORAGE_KEY, json({ ids: [1], index: 0, settings: DEFAULT_SETTINGS, updatedAt: 1, rest: ['3', 'x', 7.5] }));
+    check('rest 里的脏 id 丢掉，能认的留下', json(loadSpeedProgress().rest) === json([3, 7.5]),
+      json(loadSpeedProgress().rest));
+    clearSpeedProgress();
 
     const badPayloads = [
       '{', 'not json', '[]', 'null', '"text"', '42',
@@ -877,6 +1238,47 @@ async function main() {
         uninstallStorage();
       }
     })());
+
+    // 随机速刷的端到端：落盘要带上没抽的词，重进才是同一串接着往下抽。
+    check('随机速刷中途退出再重进：接在最后一张看过的，没抽的接着抽完整批', (() => {
+      const store = installStorage();
+      const drawSettings = { ...DEFAULT_SETTINGS, order: 'draw' };
+      // 复刻页面 persistProgress：抽过的进 ids，没抽的进 rest。
+      const persist = (s) => {
+        const rec = { ids: s.cards.map(w => cardKey(w)), index: s.index, settings: { ...s.settings }, updatedAt: Date.now() };
+        if (s.pending.length > 0) rec.rest = s.pending.map(w => cardKey(w));
+        saveSpeedProgress(rec);
+      };
+      try {
+        const state = startRandom(new Array(40).fill(0.5));
+        const first = createSession(deckP, drawSettings);
+        for (let i = 0; i < 3; i++) {
+          revealCard(first);
+          setMark(first, 'known');
+          goNext(first);
+        }
+        persist(first);
+        const again = restoreSession(deckP, loadSpeedProgress(), drawSettings);
+        const sameCard = again !== null && json(again.cards.map(w => w.id)) === json(first.cards.map(w => w.id))
+          && again.index === first.index && currentCard(again).thai === currentCard(first).thai;
+        const membership = again !== null &&
+          json([...again.cards, ...again.pending].map(w => w.id).sort((x, y) => x - y)) === json(ids10);
+        while (again !== null && goNext(again)) { /* 一路抽到本轮结尾 */ }
+        const results = {
+          sameCard, membership, noRepeat: again !== null && new Set(again.cards.map(w => w.id)).size === 10,
+          drained: again !== null && again.pending.length === 0 && isLastCard(again),
+          total: again !== null && totalOf(again), calls: state.calls, keys: store.size,
+        };
+        stopRandom();
+        return results.sameCard && results.membership && results.noRepeat && results.drained
+          && results.total === 10 && results.calls === 10 && results.keys === 1;
+      } catch (e) {
+        return false;
+      } finally {
+        stopRandom();
+        uninstallStorage();
+      }
+    })());
   } finally {
     uninstallStorage();
   }
@@ -897,11 +1299,22 @@ async function main() {
       (pageSrc.match(/saveSpeedProgress\(/g) || []).length === 1
       && (pageSrc.match(/await saveSpeedStatus\(/g) || []).length === 1);
     check('设置页有可续/不可续两套文案',
-      /继续速刷（第 \$\{positionOf\(resumable\)\} \/ \$\{resumable\.cards\.length\} 张）/.test(pageSrc)
+      /继续速刷（第 \$\{positionOf\(resumable\)\} \/ \$\{totalOf\(resumable\)\} 张）/.test(pageSrc)
       && /开始速刷（\$\{count\} 张）/.test(pageSrc));
     check('设置页显示上次刷到第几张与当时的筛选',
-      /上次刷到第 \$\{positionOf\(resumable\)\} \/ \$\{resumable\.cards\.length\} 张/.test(pageSrc)
+      /上次刷到第 \$\{positionOf\(resumable\)\} \/ \$\{totalOf\(resumable\)\} 张/.test(pageSrc)
       && /settingsSummary\(resumable\.settings\)/.test(pageSrc));
+    check('张数一律按「已抽 + 待抽」算，随机速刷的分母不会一路变小',
+      /header\.querySelector\('#sb-pos'\)!\.textContent = `\$\{positionOf\(s\)} \/ \$\{totalOf\(s\)\}`/.test(pageSrc)
+      && /const percent = Math\.round\(\(\(s\.index \+ 1\) \/ totalOf\(s\)\) \* 100\)/.test(pageSrc)
+      && (pageSrc.match(/totalOf\(/g) || []).length === 4,
+      `命中 ${(pageSrc.match(/totalOf\(/g) || []).length} 处`);
+    check('随机速刷把没抽到的 id 一起记进进度，接续才是同一串',
+      /if \(s\.pending\.length > 0\) record\.rest = s\.pending\.map\(word => cardKey\(word\)\);/.test(pageSrc)
+      && /ids: s\.cards\.map\(word => cardKey\(word\)\),\s*\n\s*index: s\.index,/.test(pageSrc));
+    check('其余三种模式的进度记录不带 rest 字段',
+      !/rest:/.test((pageSrc.match(/const record: SpeedProgressRecord = \{[\s\S]*?\n  \};/) || [''])[0]),
+      (pageSrc.match(/const record: SpeedProgressRecord = \{[\s\S]*?\n  \};/) || [''])[0]);
     check('筛选与进度不符时说明原因，不假装能续',
       /上次的位置属于另一套筛选条件/.test(pageSrc) && /resumableSession\(\) \?\? createSession\(poolWithinCategory\(\), settings\)/.test(pageSrc));
     check('从头开始这一串走 createSession，不动长期状态',
@@ -921,7 +1334,18 @@ async function main() {
       && /\.speed-rules-text \{/.test(cssSrc));
     check('折叠框默认收起，进度写在标题行里不收起来就看不见',
       !/<details class="csv-spec" open>/.test(pageSrc)
-      && /rulesSub\.textContent = `上次刷到第 \$\{positionOf\(resumable\)\} \/ \$\{resumable\.cards\.length\} 张`/.test(pageSrc));
+      && /rulesSub\.textContent = `上次刷到第 \$\{positionOf\(resumable\)\} \/ \$\{totalOf\(resumable\)\} 张`/.test(pageSrc));
+    // 顺序设置：四个 chip 一排，文案取自 ORDER_OPTIONS，界面不再各写各的名字。
+    check('顺序是四个 chip，沿用分类/范围那套样式而不是标签页',
+      /<div class="chip-group" id="sb-order">/.test(pageSrc)
+      && /ORDER_OPTIONS\.map\(opt => `[\s\S]{0,160}?data-order="\$\{opt\.order\}">\$\{opt\.label\}<\/button>/.test(pageSrc)
+      && !/<div class="tabs" id="sb-order">/.test(pageSrc), pageSrc.match(/id="sb-order"/g)?.length);
+    check('顺序 chip 的选中态与分类/范围一致（selected），点击只改顺序',
+      /container\.querySelectorAll\('#sb-order \.chip'\)\.forEach\(chip => \{\s*\n\s*chip\.addEventListener\('click', \(\) => \{\s*\n\s*container\.querySelectorAll\('#sb-order \.chip'\)\.forEach\(other => other\.classList\.remove\('selected'\)\);/.test(pageSrc)
+      && /settings = \{ \.\.\.settings, order: chip\.getAttribute\('data-order'\) as SpeedOrder \};/.test(pageSrc));
+    check('摘要行的顺序名取自同一份 ORDER_OPTIONS，不留第二套文案',
+      /ORDER_OPTIONS\.find\(opt => opt\.order === s\.order\)\?\.label/.test(pageSrc)
+      && !/随机顺序|原始顺序/.test(pageSrc), (pageSrc.match(/随机顺序|原始顺序/g) || []));
     check('进度段不再自套一张卡，说明文案也不留第二张标题卡',
       !/class="card speed-resume/.test(pageSrc) && !/直接读现有词库/.test(pageSrc));
     const backupBlock = (moreSrc.match(/const data = \{[\s\S]*?\n    \};/) || [''])[0];
