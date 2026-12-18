@@ -1,10 +1,14 @@
 import { escapeHtml, toneTagsHtml } from '../lib/utils';
 import { getWord, type Word } from '../db/vocabulary';
 import { bindSpeakButton, speakButtonHtml } from './card-speak';
+import { MASTERY_STATUS_LABEL, masteryActionLabel } from '../db/mastery';
+import type { MasteryStatus } from '../db/index';
 
 export interface WordDetailOptions {
   extraHtml?: string;
   onEdit?: (word: Word) => void;
+  /** 传了才渲染掌握切换按钮：目前只有词库页有掌握入口，别的页面保持原样 */
+  mastery?: { status: MasteryStatus; onToggle: (word: Word) => void };
 }
 
 function row(label: string, valueHtml: string): string {
@@ -18,6 +22,12 @@ function row(label: string, valueHtml: string): string {
 
 function empty(text: string): string {
   return `<span class="detail-empty">${escapeHtml(text)}</span>`;
+}
+
+// 词库卡片上的掌握角标。没标过的词不渲染——给整库挂一排「未标记」只是噪声。
+export function masteryBadgeHtml(status: MasteryStatus): string {
+  if (status === 'learning') return '';
+  return `<span class="tag mastery-tag mastery-${status}">${escapeHtml(MASTERY_STATUS_LABEL[status])}</span>`;
 }
 
 function buildBody(word: Word, opts: WordDetailOptions): string {
@@ -65,6 +75,8 @@ function buildBody(word: Word, opts: WordDetailOptions): string {
 
     ${opts.onEdit ? `<button class="btn btn-secondary btn-block" id="btn-detail-edit" style="margin-top:16px;">编辑该单词</button>` : ''}
 
+    ${opts.mastery ? `<button class="btn ${opts.mastery.status === 'mastered' ? 'btn-outline' : 'btn-success'} btn-block" id="btn-detail-mastery" ${opts.onEdit ? 'style="margin-top:12px;"' : 'style="margin-top:16px;"'}>${masteryActionLabel(opts.mastery.status)}</button>` : ''}
+
     ${opts.extraHtml ? `<div class="detail-extra">${opts.extraHtml}</div>` : ''}
   `;
 }
@@ -100,6 +112,10 @@ export function showWordDetail(word: Word, opts: WordDetailOptions = {}): void {
   overlay.querySelector('#btn-detail-edit')?.addEventListener('click', () => {
     close();
     opts.onEdit?.(word);
+  });
+
+  overlay.querySelector('#btn-detail-mastery')?.addEventListener('click', () => {
+    opts.mastery?.onToggle(word);
   });
 }
 

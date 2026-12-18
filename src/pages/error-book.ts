@@ -210,18 +210,18 @@ export async function renderErrorBookPage(container: HTMLElement): Promise<void>
               ${(w.romanization ?? '').trim() ? `<div class="word-card-roman">${escapeHtml(w.romanization!.trim())}</div>` : ''}
               <div style="font-size:0.85rem; color:var(--text-secondary);">${escapeHtml(w.meaning)}</div>
             </div>
-            <button class="btn btn-sm btn-success" data-master="${w.id}">已掌握</button>
+            <button class="btn btn-sm btn-success" data-stubborn-done="${w.id}">移出顽固</button>
           </div>
         </div>
       `).join('')}
     `;
 
-    errorContent.querySelectorAll('[data-master]').forEach(btn => {
+    errorContent.querySelectorAll('[data-stubborn-done]').forEach(btn => {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
-        const id = parseInt(btn.getAttribute('data-master')!);
+        const id = parseInt(btn.getAttribute('data-stubborn-done')!);
         await markStubbornMastered(id);
-        showSuccess('已标记为掌握');
+        showSuccess('已移出顽固词');
         loadStubbornWords();
       });
     });

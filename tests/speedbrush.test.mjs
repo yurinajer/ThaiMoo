@@ -1,6 +1,6 @@
 // 单词速刷回归测试：分类/范围/方向/顺序/翻卡/作答/统计/不认识名单的纯逻辑，
-// 速刷状态的持久化与 v3→v4 迁移，以及最重要的数据隔离——跑完整一轮速刷后，
-// 词库、排期、错题、顽固词、每日统计逐字节不变。
+// 速刷状态的持久化与 v3→v5 迁移，以及最重要的数据隔离——跑完整一轮速刷后，
+// 词库、排期、错题、顽固词、每日统计、掌握档案逐字节不变。
 // 运行：node tests/speedbrush.test.mjs
 // 隔离性：只在 node 进程内的 fake-indexeddb（内存实现）里建库，进程退出即消失，
 // 不会接触浏览器里的 ThaiLearnDB、本地学习数据或线上数据。
@@ -76,11 +76,13 @@ const WANT_DEFAULTS = { category: '', scope: 'all', direction: 'thai-to-cn', ord
 
 // 速刷不许碰的写入口与排期面（源码文本级守卫，覆盖页面与逻辑两层）。
 const FORBIDDEN = [
-  'GRADE_TABLE', 'gradeReview', 'initNewWordReview', 'ungraduateWord', 'planReviewSession',
-  'planSessionCounts', 'nextReviewTime', 'gradeSpec', 'isGraduated',
+  'gradeReview', 'initNewWordReview', 'planReviewSession', 'planSessionCounts',
+  'REVIEW_GRADES', 'previewGrades', 'resolveDue', 'shortRelearnUsed',
+  'SHORT_AGAIN_MAX_PER_DAY', 'nextLocalDayStartMs', 'relearnDate', 'relearnCount',
   'addErrorRecord', 'updateStreak', 'getOrCreateDailyStat', 'getTodayStats', 'recordDailyActivity',
+  'markMastered', 'clearMastery', 'toggleMastery', 'applyReviewOutcome', 'loadMasteries',
   'addWord', 'updateWord', 'deleteWord', 'deleteWords', 'importWords', 'getWord',
-  'reviewStates', 'dailyStats', 'errorRecords', 'stubbornWords', 'voiceClips', 'minimalPairGroups',
+  'reviewStates', 'masteries', 'dailyStats', 'errorRecords', 'stubbornWords', 'voiceClips', 'minimalPairGroups',
   'mountAudioBar', 'word-detail', 'audio-bar', "from 'dexie'", 'db.', '.put(', '.bulkAdd(', '.bulkPut(',
 ];
 
@@ -131,7 +133,7 @@ async function main() {
     optimizeDeps: { noDiscovery: true, include: [] },
   });
 
-  let db, ThaiLearnDB, sb, vocab, review, errors, speedStatus, speedProgress;
+  let db, ThaiLearnDB, sb, vocab, review, errors, speedStatus, speedProgress, mastery;
   try {
     ({ db, ThaiLearnDB } = await server.ssrLoadModule('/src/db/index.ts'));
     sb = await server.ssrLoadModule('/src/lib/speedbrush.ts');
@@ -140,6 +142,7 @@ async function main() {
     errors = await server.ssrLoadModule('/src/db/errors.ts');
     speedStatus = await server.ssrLoadModule('/src/db/speedStatus.ts');
     speedProgress = await server.ssrLoadModule('/src/lib/speedProgress.ts');
+    mastery = await server.ssrLoadModule('/src/db/mastery.ts');
   } finally {
     await server.close();
   }
@@ -571,18 +574,21 @@ async function main() {
     }
   }
 
-  // ---------- 8. 数据隔离：跑完整一轮，五表逐字节不变 ----------
+  // ---------- 8. 数据隔离：跑完整一轮，复习侧各表逐字节不变 ----------
   await race(vocab.importWords(mk(4, '隔离')), 'seed 1');
   const seeded = await race(vocab.getAllWords(), 'seeded');
   const ids = seeded.map(w => w.id);
+  const R = review.Rating;
   await race(review.initNewWordReview(ids[0]), 'init 0');
-  await race(review.gradeReview(ids[0], 1), 'grade 0');       // 10 分钟后到期
+  await race(review.gradeReview(ids[0], R.Good), 'grade 0');    // 新词首评：不早于 10 分钟
+  await race(mastery.markMastered(ids[0]), 'master 0');         // 已掌握，但排期照旧
   await race(review.initNewWordReview(ids[1]), 'init 1');
-  await race(review.gradeReview(ids[1], 1), 'grade 1');       // 错题 + 顽固词
+  await race(mastery.markMastered(ids[1]), 'master 1');
+  await race(review.gradeReview(ids[1], R.Again), 'grade 1');   // 忘记 → 需巩固 + 重学兜底
   await race(review.initNewWordReview(ids[2]), 'init 2');
-  await race(review.gradeReview(ids[2], 3), 'grade 2');
+  await race(review.gradeReview(ids[2], R.Hard), 'grade 2');
   await race(review.initNewWordReview(ids[3]), 'init 3');
-  await race(review.gradeReview(ids[3], 6), 'grade 3');       // 已牢记（毕业哨兵）
+  await race(review.gradeReview(ids[3], R.Easy), 'grade 3');    // 直接进复习态，排到十几天后
   await race(errors.addErrorRecord(ids[2], 'spelling', 'q', 'a', 'b'), 'error 2');
 
   const snapshot = async () => json({
@@ -593,13 +599,15 @@ async function main() {
     dailyStats: await db.dailyStats.toArray(),
     // 纯逻辑层连速刷状态表都不该碰——写库只发生在页面的作答回调里。
     speedStatuses: await db.speedStatuses.toArray(),
+    // 掌握档案和速刷的「认识/不认识」只是字面像，必须互不串写。
+    masteries: await db.masteries.toArray(),
   });
 
   const before = await snapshot();
   const b = JSON.parse(before);
   const beforeDue = await race(review.getDueCount(), 'due before');
   const beforeNew = await race(review.getNewWordCount(), 'new before');
-  const beforeGraduated = await race(review.getGraduatedCount(), 'graduated before');
+  const beforeMastered = await race(db.masteries.count(), 'mastered before');
   const project = rows => json(rows.map(x => [x.wordId, x.nextReview, x.state, x.reps, x.lapses, x.difficulty, x.stability]));
 
   // 与页面完全一致的调用序列：取词 → 建会话 → 逐张翻答案/作答/切卡 → 统计 → 只刷不认识 → 再一轮
@@ -648,9 +656,9 @@ async function main() {
 
   const after = await snapshot();
   const a = JSON.parse(after);
-  check('速刷全程不改任何复习数据（六表逐字节一致）', before === after,
+  check('速刷全程不改任何复习数据（七表逐字节一致）', before === after,
     before === after ? '' : `before=${before}\nafter =${after}`);
-  check('Dexie 声明版本升到 4（v4 只加速刷状态表）', db.verno === 4, `实际 ${db.verno}`);
+  check('Dexie 声明版本升到 5（v4 加速刷状态表，v5 加掌握档案）', db.verno === 5, `实际 ${db.verno}`);
   check('排期行的 nextReview/state/reps/lapses/难度/稳定度原样',
     project(b.reviewStates) === project(a.reviewStates) && a.reviewStates.length === 4,
     `实际 ${a.reviewStates.length} 行`);
@@ -658,8 +666,10 @@ async function main() {
   check('待复习数量不变', (await race(review.getDueCount(), 'due after')) === beforeDue,
     `${beforeDue} → ${await race(review.getDueCount(), 'due after2')}`);
   check('新词数量不变', (await race(review.getNewWordCount(), 'new after')) === beforeNew);
-  check('已牢记数量不变', (await race(review.getGraduatedCount(), 'graduated after')) === beforeGraduated);
-  check('词库条数与 updatedAt 未被改动（掌握状态没有被动过）',
+  check('掌握档案数量不变（速刷的「认识」不进档案）',
+    (await race(db.masteries.count(), 'mastered after')) === beforeMastered,
+    `${beforeMastered} → ${await race(db.masteries.count(), 'mastered after2')}`);
+  check('词库条数与 updatedAt 未被改动',
     a.words.length === b.words.length &&
     json(a.words.map(w => [w.id, w.updatedAt, w.thai, w.meaning, w.tags])) ===
     json(b.words.map(w => [w.id, w.updatedAt, w.thai, w.meaning, w.tags])));
@@ -808,7 +818,7 @@ async function main() {
     (await db.speedStatuses.count()) === rowsBeforeDelete - 1 &&
     (await db.speedStatuses.get(idA))?.status === 'unknown');
 
-  // ---------- 11. v3 老库升 v4：只多出一张空表，历史数据一字不动 ----------
+  // ---------- 11. v3 老库一路升到 v5：只多出两张空表，历史排期不丢 ----------
   {
     const legacy = await buildLegacyDb(V3_LEGACY_DB, 3, PRE_V4_STORES);
     const legacyWords = [{ id: 7, thai: 'สวัสดี', meaning: '你好', toneMark: 'mid', pos: '感叹词', example: '', note: '', tags: ['问候'], createdAt: 1000, updatedAt: 2000 }];
@@ -821,13 +831,16 @@ async function main() {
     legacy.close();
 
     const upgraded = new ThaiLearnDB(V3_LEGACY_DB);
-    check('老库打开后升到 4', upgraded.verno === 4, `实际 ${upgraded.verno}`);
+    check('老库打开后一路升到 5', upgraded.verno === 5, `实际 ${upgraded.verno}`);
     check('升级新增的速刷状态表是空的', (await upgraded.speedStatuses.count()) === 0);
+    check('升级新增的掌握档案表是空的（迁移不凭空造档案）', (await upgraded.masteries.count()) === 0);
     check('升级不改动单词记录', json(await upgraded.words.toArray()) === json(legacyWords),
       `实际 ${json(await upgraded.words.toArray())}`);
-    check('升级不改动 FSRS 排期（难度/稳定度/复习日期全原样）',
-      json(await upgraded.reviewStates.toArray()) === json(legacyStates),
-      `实际 ${json(await upgraded.reviewStates.toArray())}`);
+    const migrated = (await upgraded.reviewStates.toArray()).find(r => r.wordId === 7);
+    check('升级不丢排期行，到期时刻原样保留', !!migrated && migrated.nextReview === 90000,
+      `实际 ${json(migrated)}`);
+    check('迁移盖上 FSRS 版本标记，复习次数照搬',
+      migrated?.fsrsVer === 2 && migrated?.reps === 4 && migrated?.lapses === 1, `实际 ${json(migrated)}`);
     check('升级不改动错题', json(await upgraded.errorRecords.toArray()) === json(legacyErrors));
     check('升级不改动 settings', (await upgraded.settings.get('grammarSeeded'))?.value === '1700000000000');
     await upgraded.delete();
@@ -1351,7 +1364,7 @@ async function main() {
     const backupBlock = (moreSrc.match(/const data = \{[\s\S]*?\n    \};/) || [''])[0];
     const backupKeys = [...backupBlock.matchAll(/^\s{6}(\w+):/gm)].map(m => m[1]);
     check('进度不进 JSON 备份：恢复会重排词 id，位置只能留在本机',
-      backupKeys.length === 14 && backupKeys.includes('speedStatuses')
+      backupKeys.length === 15 && backupKeys.includes('speedStatuses') && backupKeys.includes('masteries')
       && !backupKeys.some(k => /progress/i.test(k)) && !/lib\/speedProgress/.test(moreSrc),
       json(backupKeys));
   }

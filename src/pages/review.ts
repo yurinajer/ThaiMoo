@@ -1,25 +1,23 @@
 import { createElement, escapeHtml, toneTagsHtml } from '../lib/utils';
 import {
   gradeReview, initNewWordReview, planReviewSession, planSessionCounts,
-  getDueCount, getNewWordCount, getGraduatedCount, getGraduatedReviewStates, ungraduateWord,
-  GRADE_TABLE, type ReviewGrade,
+  getDueCount, getNewWordCount, reviewPreviews, parseReviewGrade,
+  REVIEW_GRADES, Rating, type ReviewGrade,
 } from '../db/review';
+import { getMasteredCount, getNeedsReinforcementCount } from '../db/mastery';
 import { getWord, type Word } from '../db/vocabulary';
 import { addErrorRecord } from '../db/errors';
 import { bindSpeakButton, speakButtonHtml } from '../components/card-speak';
 import { showSuccess } from '../components/toast';
-import type { ReviewState } from '../db/index';
 
 type ReviewMode = 'thai-to-cn' | 'cn-to-thai';
 
-// 按钮配色沿用原 4 档的类名，第 5、6 档在 components.css 里补
+// 四档按钮的配色类名，和 components.css 里那四条规则一一对应
 const GRADE_BTN_CLASS: Record<ReviewGrade, string> = {
   1: 'fsrs-btn-again',
   2: 'fsrs-btn-hard',
   3: 'fsrs-btn-good',
   4: 'fsrs-btn-easy',
-  5: 'fsrs-btn-learned',
-  6: 'fsrs-btn-mastered',
 };
 
 interface ReviewItem {
@@ -35,12 +33,14 @@ export async function renderReviewPage(container: HTMLElement): Promise<void> {
   const content = createElement('div', { className: 'page-content' });
   container.appendChild(content);
 
-  const [dueCount, newCount, graduatedCount] = await Promise.all([getDueCount(), getNewWordCount(), getGraduatedCount()]);
+  const [dueCount, newCount, masteredCount, reinforceCount] = await Promise.all([
+    getDueCount(), getNewWordCount(), getMasteredCount(), getNeedsReinforcementCount(),
+  ]);
 
   const queueIsEmpty = dueCount + newCount === 0;
   const cap = planSessionCounts(dueCount, newCount);
 
-  if (queueIsEmpty && graduatedCount === 0) {
+  if (queueIsEmpty) {
     content.innerHTML = `
       <div class="empty-state" style="margin-top:60px;">
         <span class="emoji">🍊</span>
@@ -52,8 +52,6 @@ export async function renderReviewPage(container: HTMLElement): Promise<void> {
     return;
   }
 
-  // 队列暂时为空也要留着开始复习的入口：下面「取消毕业」会把词放回队列，
-  // 入口常驻就不必为了补一个按钮而整页重绘。空队列点它只会提示，不会开一轮空气复习。
   content.innerHTML = `
     <div class="card" style="text-align:center; margin-bottom:16px;">
       <div style="display:flex; justify-content:space-around;">
@@ -66,42 +64,39 @@ export async function renderReviewPage(container: HTMLElement): Promise<void> {
           <div style="font-size:1.5rem; font-weight:700; color:var(--green-500);" id="stat-new">${newCount}</div>
         </div>
         <div>
-          <div style="font-size:0.8rem; color:var(--text-muted);">已牢记</div>
-          <div style="font-size:1.5rem; font-weight:700; color:var(--text-secondary);" id="stat-graduated">${graduatedCount}</div>
+          <div style="font-size:0.8rem; color:var(--text-muted);">已掌握</div>
+          <div style="font-size:1.5rem; font-weight:700; color:var(--text-secondary);" id="stat-mastered">${masteredCount}</div>
         </div>
       </div>
+      ${reinforceCount > 0 ? `<div class="mastered-note">需巩固 ${reinforceCount} 词，在词库页「需巩固」筛选里</div>` : ''}
     </div>
-
-    ${queueIsEmpty ? `
-      <div class="card" style="text-align:center;">
-        <p>今天没有需要复习的词</p>
-        <p style="font-size:0.85rem; color:var(--text-muted); margin-top:8px;">去词库添加新单词吧</p>
-        <a href="#/vocabulary" class="btn btn-primary" style="margin-top:16px;">去添加</a>
-      </div>
-    ` : ''}
 
     <div class="tabs" id="mode-tabs" style="margin-top:16px;">
       <button class="tab active" data-mode="thai-to-cn">泰文 → 中文</button>
       <button class="tab" data-mode="cn-to-thai">中文 → 泰文 · 可选默写</button>
     </div>
 
-    <button class="btn btn-primary btn-block btn-lg" id="btn-start-review">${queueIsEmpty ? '开始复习' : `开始复习（本轮 ${cap.planned} 张）`}</button>
+    <button class="btn btn-primary btn-block btn-lg" id="btn-start-review">开始复习（本轮 ${cap.planned} 张）</button>
     ${cap.dueOmitted + cap.newOmitted > 0 ? `<p class="review-cap-notice">剩余 到期 ${cap.dueOmitted} · 新词 ${cap.newOmitted}，下一轮继续</p>` : ''}
 
-    ${graduatedCount > 0 ? `
-      <div class="card" style="margin-top:16px;">
-        <button class="graduated-toggle" id="btn-graduated-toggle" aria-expanded="false">
-          <span class="row-icon-dot"></span>
-          <span>已牢记 ${graduatedCount} 词 · 查看并取消</span>
-        </button>
-        <div id="graduated-panel" hidden></div>
+    <details class="csv-spec" style="margin-top:16px;">
+      <summary class="csv-spec-title">复习规则<span class="csv-spec-sub">间隔由 FSRS 按每个词的记忆状态现算</span></summary>
+      <div class="csv-spec-body">
+        <div class="csv-spec-h">四档评分</div>
+        <ul class="csv-spec-list">
+          ${REVIEW_GRADES.map(spec => `<li><span class="csv-spec-id">${spec.label}</span> — ${spec.hint}</li>`).join('')}
+        </ul>
+        <div class="csv-spec-h">怎么排期</div>
+        <ul class="csv-spec-list">
+          <li>按钮上那行小字就是这一档此刻算出的间隔，评完就排到那个时间。</li>
+          <li>忘记按 10 分钟步长重学，同一个词当天最多 3 次；用完就推到明天，之后接着学。</li>
+          <li>复习间隔会随回忆表现自己变长，没有固定的「1 天 / 3 天 / 7 天」。</li>
+          <li>在词库里标过「已掌握」的词照常复习，排期不因掌握状态改变。</li>
+          <li>已掌握的词选了忘记会转成「需巩固」，之后任一档回忆成功就回到「已掌握」。</li>
+        </ul>
       </div>
-    ` : ''}
+    </details>
   `;
-
-  if (graduatedCount > 0) {
-    mountGraduatedSection(content);
-  }
 
   let currentMode: ReviewMode = 'thai-to-cn';
 
@@ -120,60 +115,6 @@ export async function renderReviewPage(container: HTMLElement): Promise<void> {
       return;
     }
     startReviewSession(container, items, currentMode);
-  });
-}
-
-// 「已牢记」的词排到时间轴尽头，不再自动回来，所以这里给它一个名单和出口。
-// 名单点开才查库，折叠时不付出遍历代价。
-function mountGraduatedSection(content: HTMLElement): void {
-  const toggle = content.querySelector('#btn-graduated-toggle') as HTMLButtonElement;
-  const panel = content.querySelector('#graduated-panel') as HTMLElement;
-  const statGraduated = content.querySelector('#stat-graduated') as HTMLElement;
-  const statDue = content.querySelector('#stat-due') as HTMLElement;
-  let rows: { state: ReviewState; word: Word }[] | null = null;
-
-  toggle.addEventListener('click', async () => {
-    if (panel.hidden) {
-      if (!rows) {
-        const states = await getGraduatedReviewStates();
-        const words = await Promise.all(states.map(s => getWord(s.wordId)));
-        rows = states
-          .map((state, i) => ({ state, word: words[i] }))
-          .filter((row): row is { state: ReviewState; word: Word } => !!row.word);
-      }
-      panel.innerHTML = rows.length === 0
-        ? `<div class="graduated-empty">名单已空</div>`
-        : rows.map(({ word }) => `
-          <div class="list-item" data-word-id="${word.id}">
-            <div class="list-item-content">
-              <div class="list-item-title" style="font-family:var(--font-thai);">${escapeHtml(word.thai)}</div>
-              <div class="list-item-subtitle">${escapeHtml(word.meaning)}</div>
-            </div>
-            <div class="list-item-action">
-              <button class="btn btn-secondary btn-sm" data-ungraduate>取消毕业</button>
-            </div>
-          </div>
-        `).join('');
-      panel.hidden = false;
-      toggle.setAttribute('aria-expanded', 'true');
-    } else {
-      panel.hidden = true;
-      toggle.setAttribute('aria-expanded', 'false');
-    }
-  });
-
-  panel.addEventListener('click', async (e) => {
-    const btn = (e.target as HTMLElement).closest?.('[data-ungraduate]') as HTMLElement | null;
-    if (!btn) return;
-    const rowEl = btn.closest('.list-item') as HTMLElement;
-    const wordId = parseInt(rowEl.getAttribute('data-word-id')!, 10);
-    await ungraduateWord(wordId);
-    rows = rows?.filter(r => r.state.wordId !== wordId) ?? null;
-    rowEl.remove();
-    statGraduated.textContent = String(Math.max(0, parseInt(statGraduated.textContent!, 10) - 1));
-    statDue.textContent = String(parseInt(statDue.textContent!, 10) + 1);
-    toggle.querySelector('span:last-child')!.textContent = `已牢记 ${statGraduated.textContent} 词 · 查看并取消`;
-    if (rows && rows.length === 0) panel.innerHTML = `<div class="graduated-empty">名单已空</div>`;
   });
 }
 
@@ -206,7 +147,7 @@ function startReviewSession(container: HTMLElement, items: ReviewItem[], mode: R
   let correctCount = 0;
   let isFlipped = false;
 
-  function renderCurrentItem(): void {
+  async function renderCurrentItem(): Promise<void> {
     if (currentIndex >= items.length) {
       renderSessionComplete(container, correctCount, items.length);
       return;
@@ -270,10 +211,12 @@ function startReviewSession(container: HTMLElement, items: ReviewItem[], mode: R
     content.appendChild(card);
 
     const fsrsButtons = createElement('div', { className: 'fsrs-buttons', style: 'display:none;', id: 'fsrs-buttons' });
-    fsrsButtons.innerHTML = GRADE_TABLE.map(spec => `
-      <button class="fsrs-btn ${GRADE_BTN_CLASS[spec.grade]}" data-grade="${spec.grade}">
-        <span>${spec.label}</span>
-        <span class="interval">${spec.interval}</span>
+    // 间隔不是写死的档名，是拿这张卡对四档各试算一次的结果，和真正评分走同一条路径。
+    const previews = await reviewPreviews(item.word.id!);
+    fsrsButtons.innerHTML = previews.map(preview => `
+      <button class="fsrs-btn ${GRADE_BTN_CLASS[preview.grade]}" data-grade="${preview.grade}" title="${escapeHtml(preview.hint)}">
+        <span>${preview.label}</span>
+        <span class="interval">${preview.intervalLabel}</span>
       </button>
     `).join('');
     content.appendChild(fsrsButtons);
@@ -361,10 +304,10 @@ function startReviewSession(container: HTMLElement, items: ReviewItem[], mode: R
 
     fsrsButtons.querySelectorAll('.fsrs-btn').forEach(btn => {
       btn.addEventListener('click', async () => {
-        const grade = parseInt(btn.getAttribute('data-grade')!, 10) as ReviewGrade;
+        const grade = parseReviewGrade(btn.getAttribute('data-grade'));
         await gradeReview(item.word.id!, grade);
 
-        if (grade === 1) {
+        if (grade === Rating.Again) {
           await addErrorRecord(
             item.word.id!,
             'review',
@@ -372,19 +315,19 @@ function startReviewSession(container: HTMLElement, items: ReviewItem[], mode: R
             '(复习中跳过)',
             mode === 'thai-to-cn' ? item.word.meaning : item.word.thai
           );
-          // 忘记只改排期（10 分钟后到期），本轮不补考：队列是开始复习时的一次性快照，
-          // 想再过一遍就下一轮进来。
+          // 忘记只把这张卡交给 FSRS（10 分钟步长重学，当天满 3 次就推到明天），本轮不补考：
+          // 队列是开始复习时的一次性快照，想再过一遍就下一轮进来。
         } else {
           correctCount++;
         }
 
         currentIndex++;
-        renderCurrentItem();
+        await renderCurrentItem();
       });
     });
   }
 
-  renderCurrentItem();
+  void renderCurrentItem();
 }
 
 export function canSubmitDictation(value: string): boolean {

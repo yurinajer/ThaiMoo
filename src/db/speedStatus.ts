@@ -3,8 +3,8 @@ export type { SpeedStatus } from './index';
 
 export type SpeedStatusValue = SpeedStatus['status'];
 
-// 速刷状态表和复习排期表是两套平行数据：这里只认 wordId/status/updatedAt，
-// 不读也不写任何排期字段，所以「认识」永远不会变成复习里的「已牢记」。
+// 速刷状态表和复习排期、掌握档案是三套平行数据：这里只认 wordId/status/updatedAt，
+// 既不写排期字段，也不会把「认识」当成用户标过的「已掌握」。
 export async function loadSpeedStatuses(): Promise<Map<number, SpeedStatusValue>> {
   const rows = await db.speedStatuses.toArray();
   return new Map(rows.map(row => [row.wordId, row.status]));

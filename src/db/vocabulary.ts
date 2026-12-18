@@ -33,13 +33,15 @@ export async function deleteWords(ids: number[]): Promise<number> {
 
   await db.transaction(
     'rw',
-    [db.words, db.reviewStates, db.errorRecords, db.stubbornWords, db.minimalPairGroups, db.voiceClips, db.speedStatuses],
+    [db.words, db.reviewStates, db.errorRecords, db.stubbornWords, db.minimalPairGroups, db.voiceClips, db.speedStatuses, db.masteries],
     async () => {
       await db.words.bulkDelete(ids);
       await db.reviewStates.bulkDelete(ids);
       await db.stubbornWords.bulkDelete(ids);
       // 速刷状态主键也是 wordId，词没了留着就是孤儿行，按同一个 id 直接收掉。
       await db.speedStatuses.bulkDelete(ids);
+      // 掌握档案同理：词删了还留一行，恢复备份时会被当成「凭空多出来的已掌握词」。
+      await db.masteries.bulkDelete(ids);
       await db.errorRecords.where('wordId').anyOf(ids).delete();
       await db.voiceClips.where('wordId').anyOf(ids).delete();
       // 对比组的 wordIds 是普通数组字段、没有索引，只能整表过一遍再回写。

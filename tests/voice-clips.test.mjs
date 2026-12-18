@@ -84,7 +84,7 @@ async function main() {
     const b64 = await server.ssrLoadModule('/src/lib/base64.ts');
 
     // ---------- 1. v3 只新增录音表，已有 schema 一字未动 ----------
-    check('Dexie 声明版本已到 4（v4 只加速刷状态表）', db.verno === 4, `实际 ${db.verno}`);
+    check('Dexie 声明版本已到 5（v4 加速刷状态表，v5 加掌握档案）', db.verno === 5, `实际 ${db.verno}`);
     check('录音表已声明', !!db.voiceClips, `实际 ${json(Object.keys(db.tables))}`);
     check('录音表索引为 ++id, wordId, createdAt',
       json([keyOf(db.voiceClips), indexesOf(db.voiceClips)]) === json(['++id', ['createdAt', 'wordId']]),
@@ -109,10 +109,16 @@ async function main() {
       legacy.close();
 
       const upgraded = new ThaiLearnDB(V2_LEGACY_DB);
-      check('老库打开后一路升到 4', upgraded.verno === 4, `实际 ${upgraded.verno}`);
+      check('老库打开后一路升到 5', upgraded.verno === 5, `实际 ${upgraded.verno}`);
       check('升级新增的录音表是空的', (await upgraded.voiceClips.count()) === 0, `实际 ${await upgraded.voiceClips.count()}`);
+      check('升级新增的掌握档案表是空的', (await upgraded.masteries.count()) === 0, `实际 ${await upgraded.masteries.count()}`);
       check('升级不改动单词记录', json(await upgraded.words.toArray()) === json(legacyWords), `实际 ${json(await upgraded.words.toArray())}`);
-      check('升级不改动复习进度', json(await upgraded.reviewStates.toArray()) === json(legacyStates), `实际 ${json(await upgraded.reviewStates.toArray())}`);
+      const migratedStates = await upgraded.reviewStates.toArray();
+      check('升级不丢复习进度：行数和到期时刻原样',
+        migratedStates.length === legacyStates.length && migratedStates[0].nextReview === legacyStates[0].nextReview
+        && migratedStates[0].reps === legacyStates[0].reps, `实际 ${json(migratedStates)}`);
+      check('老排期换算成 FSRS 卡片：盖上版本标记，间隔由历史推导',
+        migratedStates[0].fsrsVer === 2 && migratedStates[0].elapsedDays === 1, `实际 ${json(migratedStates)}`);
       check('升级不改动 settings', (await upgraded.settings.get('grammarSeeded'))?.value === '1700000000000', `实际 ${json(await upgraded.settings.toArray())}`);
       await upgraded.delete();
     }

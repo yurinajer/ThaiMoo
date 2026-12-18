@@ -7,6 +7,8 @@ import { getStubbornCount } from '../db/errors';
 import { getSetting, setSetting, db, normalizeStubbornMastered } from '../db/index';
 import { encodeClipsForBackup, decodeClipsForRestore } from '../db/voiceClips';
 import { sanitizeSpeedStatusesForRestore } from '../db/speedStatus';
+import { normalizeReviewRows } from '../db/migrate';
+import { masteriesForRestore } from '../db/mastery';
 import { showSuccess, showError } from '../components/toast';
 
 export async function renderMorePage(container: HTMLElement): Promise<void> {
@@ -198,7 +200,7 @@ export async function renderMorePage(container: HTMLElement): Promise<void> {
 
   content.querySelector('#btn-export-all')!.addEventListener('click', async () => {
     const data = {
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       words: await db.words.toArray(),
       reviewStates: await db.reviewStates.toArray(),
@@ -214,6 +216,8 @@ export async function renderMorePage(container: HTMLElement): Promise<void> {
       voiceClips: await encodeClipsForBackup(),
       // 速刷的长期认识状态：纯 JSON 字段，直接整表导出，恢复侧对应 sanitizeSpeedStatusesForRestore。
       speedStatuses: await db.speedStatuses.toArray(),
+      // 掌握档案独立于排期整表导出：恢复侧对应 masteriesForRestore。
+      masteries: await db.masteries.toArray(),
     };
     const json = JSON.stringify(data, null, 2);
     const blob = new Blob([json], { type: 'application/json' });
@@ -241,18 +245,28 @@ export async function renderMorePage(container: HTMLElement): Promise<void> {
           return;
         }
         const clips = decodeClipsForRestore(data.voiceClips);
+        const now = Date.now();
         // 速刷状态按 wordId 存，所以过滤用的 id 集合取自这份备份自己的单词表：
         // 老备份没有这个字段就是空数组，指向已删词或格式异常的记录在 sanitize 里被丢掉。
         const validWordIds = new Set<number>((data.words as { id?: number }[])
           .filter(word => typeof word?.id === 'number')
           .map(word => word.id as number));
+        // 排期一律过一遍迁移函数：v2 备份字段原样，六档时代的老备份（含「永不复习」哨兵）
+        // 换成保守的 FSRS 卡，被旧版当成已牢记的词另外补进掌握档案。
+        const reviews = normalizeReviewRows(data.reviewStates, now);
+        // 备份自带掌握档案才整表覆盖；老备份缺这个字段时只合并写入派生行，
+        // 绝不因为「文件里没写」就把用户后来标过的掌握状态清空。
+        const hasMasteryField = Array.isArray(data.masteries);
+        const masteryRows = masteriesForRestore(data.masteries, validWordIds, reviews.graduatedIds, now);
         const statuses = sanitizeSpeedStatusesForRestore(data.speedStatuses, validWordIds);
         const skipped = (Array.isArray(data.speedStatuses) ? data.speedStatuses.length : 0) - statuses.length;
         const statusNote = statuses.length > 0
           ? `，以及 ${statuses.length} 条速刷认识状态${skipped > 0 ? `（跳过 ${skipped} 条无效记录）` : ''}`
           : '';
-        if (!confirm(`将恢复 ${data.words.length} 个单词和所有学习数据${statusNote}。当前数据将被覆盖，确定继续？`)) return;
-        await db.transaction('rw', [db.words, db.reviewStates, db.errorRecords, db.stubbornWords, db.dailyStats, db.grammarPoints, db.colloquialNotes, db.minimalPairGroups, db.referenceWords, db.settings, db.voiceClips, db.speedStatuses], async () => {
+        const masteryNote = masteryRows.length > 0 ? `，${masteryRows.length} 条掌握标记` : '';
+        const reviewNote = reviews.skipped > 0 ? `（跳过 ${reviews.skipped} 条无效排期）` : '';
+        if (!confirm(`将恢复 ${data.words.length} 个单词和所有学习数据${reviewNote}${masteryNote}${statusNote}。当前数据将被覆盖，确定继续？`)) return;
+        await db.transaction('rw', [db.words, db.reviewStates, db.errorRecords, db.stubbornWords, db.dailyStats, db.grammarPoints, db.colloquialNotes, db.minimalPairGroups, db.referenceWords, db.settings, db.voiceClips, db.speedStatuses, db.masteries], async () => {
           await db.words.clear();
           await db.reviewStates.clear();
           await db.errorRecords.clear();
@@ -264,7 +278,7 @@ export async function renderMorePage(container: HTMLElement): Promise<void> {
           await db.referenceWords.clear();
           await db.settings.clear();
           if (data.words.length) await db.words.bulkAdd(data.words);
-          if (data.reviewStates?.length) await db.reviewStates.bulkAdd(data.reviewStates);
+          if (reviews.rows.length) await db.reviewStates.bulkPut(reviews.rows);
           if (data.errorRecords?.length) await db.errorRecords.bulkAdd(data.errorRecords);
           if (data.stubbornWords?.length) await db.stubbornWords.bulkAdd(data.stubbornWords.map((s: Record<string, unknown>) => ({ ...s, mastered: normalizeStubbornMastered(s.mastered) })));
           if (data.dailyStats?.length) await db.dailyStats.bulkAdd(data.dailyStats);
@@ -279,8 +293,12 @@ export async function renderMorePage(container: HTMLElement): Promise<void> {
           // 速刷状态同样按主键（wordId）覆盖，不整表清空：这套判定独立于排期，
           // 恢复流程里除它自己的表以外一个字段都不该动。
           if (statuses.length) await db.speedStatuses.bulkPut(statuses);
+          if (hasMasteryField) await db.masteries.clear();
+          if (masteryRows.length) await db.masteries.bulkPut(masteryRows);
         });
-        const restoredNotes = statuses.length > 0 ? ['速刷状态'] : [];
+        const restoredNotes: string[] = [];
+        if (masteryRows.length > 0) restoredNotes.push('掌握状态');
+        if (statuses.length > 0) restoredNotes.push('速刷状态');
         showSuccess(restoredNotes.length > 0 ? `数据恢复成功（含${restoredNotes.join('与')}）` : '数据恢复成功');
         setTimeout(() => window.location.reload(), 1000);
       } catch (e) {

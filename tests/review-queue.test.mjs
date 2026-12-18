@@ -44,7 +44,7 @@ async function main() {
   const {
     SESSION_DUE_LIMIT, SESSION_NEW_LIMIT, planReviewSession, planSessionCounts,
     getDueCount, getNewWordCount, getNewWordsWithoutReview, getDueReviewStates,
-    initNewWordReview, gradeReview,
+    initNewWordReview, gradeReview, Rating, State,
   } = review;
   const { importWords, addWord } = vocab;
 
@@ -59,8 +59,8 @@ async function main() {
   // ---------- 1. 上限就是需求里说定的两个数 ----------
   check('单轮到期上限 = 50', SESSION_DUE_LIMIT === WANT_DUE_LIMIT, `实际 ${SESSION_DUE_LIMIT}`);
   check('单轮新词上限 = 20', SESSION_NEW_LIMIT === WANT_NEW_LIMIT, `实际 ${SESSION_NEW_LIMIT}`);
-  // v4 只加了一张和复习无关的速刷状态表：队列编排本身没有动过排期表结构。
-  check('Dexie 版本为 4（v4 只加速刷状态表，排期表结构未动）', db.verno === 4, `实际 ${db.verno}`);
+  // v5 只加了一张掌握表：队列编排本身没有动过排期表结构。
+  check('Dexie 版本为 5（v5 加掌握表，排期表结构未动）', db.verno === 5, `实际 ${db.verno}`);
 
   // ---------- 2. 导入只入词库，不再当场排期 ----------
   const day1 = await race(importWords(mk(30, 'D1')), 'import day1');
@@ -152,17 +152,18 @@ async function main() {
   check('被截断的到期词仍留在到期队列里',
     (await race(getDueReviewStates(), 'dueAll')).length === dueTotal);
 
-  // ---------- 9. 已牢记的词不占名额，后面的自动补上 ----------
+  // ---------- 9. 排到未来的词不占名额，后面的自动补上 ----------
+  // 旧版靠「已牢记」毕业把词踢出队列；现在交给 FSRS：评一次优秀就排到十几天后，自然掉出到期名单。
   const headId = again1.due[0].wordId;
-  await race(gradeReview(headId, 6), 'graduate head');
+  await race(gradeReview(headId, Rating.Easy), 'grade head easy');
   const plan3 = await race(planReviewSession(), 'plan3');
-  check('毕业词退出到期队列', plan3.due.some(s => s.wordId === headId) === false);
-  check('到期总数少 1', (await race(getDueCount(), 'dueAfterGrad')) === dueTotal - 1);
+  check('优秀之后它退出到期队列', plan3.due.some(s => s.wordId === headId) === false);
+  check('到期总数少 1', (await race(getDueCount(), 'dueAfterEasy')) === dueTotal - 1);
   check('第 51 张自动补进本轮名额',
     json(plan3.due.map(s => s.wordId)) === json(sortedAll.map(x => x.wordId).filter(id => id !== headId).slice(0, WANT_DUE_LIMIT)),
     `实际 ${plan3.due.map(s => s.wordId).slice(0, 3).join()}…`);
-  check('毕业词也不回流成新词',
-    (await race(getNewWordsWithoutReview(), 'poolAfterGrad')).includes(headId) === false);
+  check('排到未来的词也不回流成新词（排期行仍在）',
+    (await race(getNewWordsWithoutReview(), 'poolAfterEasy')).includes(headId) === false);
 
   // ---------- 10. 首页/复习页那句「本轮几张」的算术 ----------
   const counts = (d, n) => json(planSessionCounts(d, n));
@@ -214,7 +215,9 @@ async function main() {
   check('忘记的到期时间落在「现在 + 10 分钟」',
     againAfter.nextReview >= t0 + 10 * MINUTE && againAfter.nextReview <= t1 + 10 * MINUTE,
     `实际 ${againAfter.nextReview - t0}ms 后`);
-  check('忘记累加 lapses，档位记为 1', againAfter.lapses === againBefore.lapses + 1 && againAfter.state === 1);
+  check('忘记把新词送进重学态，lapses 不被伪造',
+    againAfter.state === State.Learning && againAfter.lapses === againBefore.lapses,
+    `state ${againBefore.state}→${againAfter.state}，lapses ${againBefore.lapses}→${againAfter.lapses}`);
   check('忘记只累加一次复习数，今日新词不动',
     reviewsTotal(await race(db.dailyStats.toArray(), 'againStatsAfter')) === reviewsTotal(statsBefore) + 1
     && (await newWordsTotal()) === beforeN + 1);
@@ -236,9 +239,9 @@ async function main() {
   check('队列只来自 planReviewSession 的名额',
     /const plan = await planReviewSession\(\);/.test(reviewSrc)
     && /\[\.\.\.dueItems, \.\.\.newItems\]/.test(reviewSrc));
-  check('忘记仍然记错词本，且只在 grade === 1 分支里',
-    /if \(grade === 1\) \{[\s\S]{0,400}?await addErrorRecord\(/.test(reviewSrc));
-  check('六档统一走 gradeReview，忘记没有别的排期路径',
+  check('忘记仍然记错词本，且只在 Rating.Again 分支里',
+    /if \(grade === Rating\.Again\) \{[\s\S]{0,400}?await addErrorRecord\(/.test(reviewSrc));
+  check('四档统一走 gradeReview，忘记没有别的排期路径',
     /await gradeReview\(item\.word\.id!, grade\);/.test(reviewSrc));
   check('完成页分母是本轮队列长度，不随补考膨胀',
     /renderSessionComplete\(container, correctCount, items\.length\)/.test(reviewSrc));

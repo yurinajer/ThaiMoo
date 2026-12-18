@@ -1,4 +1,5 @@
 import Dexie, { type Table } from 'dexie';
+import { migrateReviewRow } from './migrate';
 
 export interface Word {
   id?: number;
@@ -20,6 +21,9 @@ export interface Word {
   updatedAt: number;
 }
 
+// 一张 FSRS 卡片在库里的样子。字段名沿用六档时代那一套（含 state 索引），
+// 语义已经整个换成 ts-fsrs 的 Card：state 存卡片状态（New/Learning/Review/Relearning），
+// difficulty/stability 重新变成引擎算出来的真参数。历史行的口径由 fsrsVer 标记区分。
 export interface ReviewState {
   wordId: number;
   difficulty: number;
@@ -29,6 +33,13 @@ export interface ReviewState {
   lastReview: number;
   nextReview: number;
   state: number;
+  elapsedDays: number;
+  scheduledDays: number;
+  /** 排期口径版本，见 db/migrate.ts 的 FSRS_REVIEW_VERSION；缺失即六档时代遗留行 */
+  fsrsVer?: number;
+  /** 短间隔重学的当日配额记账：日期口径同 todayStr()，跨天直接作废所以不需要清理 */
+  relearnDate?: string;
+  relearnCount?: number;
 }
 
 export interface ErrorRecord {
@@ -117,6 +128,35 @@ export interface SpeedStatus {
   updatedAt: number;
 }
 
+// 用户口径的「我记住它了吗」，和 FSRS 的排期状态是两回事：
+// 掌握状态不决定哪天复习，FSRS 排期也不改写掌握状态，两边只在评分那一刻交换一次事件。
+// 缺行就是 learning（没主动标过），不为它写一行垃圾数据。
+export type MasteryStatus = 'learning' | 'mastered' | 'needs_reinforcement';
+
+export interface Mastery {
+  wordId: number;
+  /** learning 只出现在读取侧的默认值里，库里存的是 mastered / needs_reinforcement */
+  status: Exclude<MasteryStatus, 'learning'>;
+  /** 第一次被标为已掌握的时刻，>0 就算进过掌握档案，降级成需巩固时这个值不清零 */
+  markedAt: number;
+  updatedAt: number;
+}
+
+export const MASTERY_STATUSES: readonly Exclude<MasteryStatus, 'learning'>[] = ['mastered', 'needs_reinforcement'];
+
+export function normalizeMasteryStatus(value: unknown): Mastery['status'] | null {
+  return MASTERY_STATUSES.includes(value as Mastery['status']) ? value as Mastery['status'] : null;
+}
+
+export function newMasteryRow(wordId: number, status: Mastery['status'], now: number, markedAt?: number): Mastery {
+  return {
+    wordId,
+    status,
+    markedAt: markedAt && markedAt > 0 ? markedAt : now,
+    updatedAt: now,
+  };
+}
+
 export interface ReferenceWord {
   id?: number;
   thai: string;
@@ -139,6 +179,7 @@ export class ThaiLearnDB extends Dexie {
   referenceWords!: Table<ReferenceWord>;
   voiceClips!: Table<VoiceClip>;
   speedStatuses!: Table<SpeedStatus>;
+  masteries!: Table<Mastery>;
 
   constructor(name = 'ThaiLearnDB') {
     super(name);
@@ -175,6 +216,28 @@ export class ThaiLearnDB extends Dexie {
     this.version(4).stores({
       speedStatuses: 'wordId, status',
     });
+    // v5 做两件事：加一张掌握状态表，并把六档时代的排期行换算成 FSRS 卡片行。
+    // 索引一个没动（reviewStates 仍是 wordId, nextReview, state），排期表结构不变，
+    // 只重写行内容：到期时刻原样保留，旧 difficulty/stability 不当参数用。
+    // 换算规则在 db/migrate.ts，备份恢复走同一个函数，所以升级过一次的设备和
+    // 从旧备份恢复的设备得到的是同一套结果。
+    this.version(5).stores({
+      masteries: 'wordId, status, markedAt',
+    }).upgrade(async tx => {
+      const now = Date.now();
+      const legacy = await tx.table('reviewStates').toArray();
+      const rows: ReviewState[] = [];
+      const masteryRows: Mastery[] = [];
+      for (const raw of legacy) {
+        const migrated = migrateReviewRow(raw, now);
+        if (!migrated) continue;
+        rows.push(migrated.row);
+        // 旧版「已牢记」是用户亲手判的，语义正好落在新的掌握档案上。
+        if (migrated.graduated) masteryRows.push(newMasteryRow(migrated.row.wordId, 'mastered', now));
+      }
+      await tx.table('reviewStates').bulkPut(rows);
+      if (masteryRows.length) await tx.table('masteries').bulkPut(masteryRows);
+    });
   }
 }
 
@@ -200,8 +263,9 @@ export function normalizeStubbornMastered(value: unknown): 0 | 1 {
   return value === 1 || value === true ? 1 : 0;
 }
 
-export function todayStr(): string {
-  const d = new Date();
+/** 应用统一的本地自然日口径；传 at 是为了把某个时刻归到它自己那一天（跨天重置计数用）。 */
+export function todayStr(at: number | Date = Date.now()): string {
+  const d = at instanceof Date ? at : new Date(at);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 

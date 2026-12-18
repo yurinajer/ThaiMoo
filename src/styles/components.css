@@ -190,6 +190,19 @@
   border-color: #ffe0b2;
 }
 
+/* 掌握角标：已掌握走青绿，需巩固走琥珀，和错题/顽固那两枚拉开色系 */
+.mastery-mastered {
+  background: #e0f2f1;
+  color: #00695c;
+  border-color: #b2dfdb;
+}
+
+.mastery-needs_reinforcement {
+  background: #fff8e1;
+  color: #b26a00;
+  border-color: #ffecb3;
+}
+
 /* Badge */
 .badge {
   display: inline-flex;
@@ -300,6 +313,13 @@
   background: var(--orange-400);
   color: var(--text-inverse);
   box-shadow: var(--shadow-sm);
+}
+
+/* 掌握筛选页签上的计数：比页签文字再弱一档，读作注脚而不是名称的一部分 */
+.mastery-tab-count {
+  font-size: 0.75rem;
+  opacity: 0.75;
+  margin-left: 2px;
 }
 
 /* List items */
@@ -658,7 +678,7 @@
   transform: rotateY(180deg);
 }
 
-/* 公共 .flashcard 的两面是绝对定位、卡盒固定 240px，内容一长就溢出卡盒压住下面的六档按钮。
+/* 公共 .flashcard 的两面是绝对定位、卡盒固定 240px，内容一长就溢出卡盒压住下面的评分按钮。
    复习卡改成和速刷同款的两面同格堆叠：卡盒随较长的正面或背面长高，
    因此背面无论塞多长的备注、例句都不会越过卡片边界，间距也不必再靠硬编码偏移补。
    翻转动画、喇叭定位容器、顶部 60px 避让全部沿用，只作用于复习卡。 */
@@ -684,16 +704,16 @@
   margin-top: var(--spacing-md);
 }
 
-/* 复习评分按钮：固定六档，3 列 2 行 */
+/* 复习评分按钮：FSRS 四档，一行摆满 */
 .fsrs-buttons {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: var(--spacing-sm);
   margin-top: var(--spacing-lg);
 }
 
 .fsrs-btn {
-  padding: 12px 8px;
+  padding: 12px 4px;
   border: none;
   border-radius: var(--radius-md);
   font-family: var(--font-cn);
@@ -729,48 +749,15 @@
   background: #e3f2fd;
   color: #1565c0;
 }
-.fsrs-btn-learned {
-  background: #ede7f6;
-  color: #4527a0;
-}
-.fsrs-btn-mastered {
-  background: #e0f2f1;
-  color: #00695c;
-}
 
 .fsrs-btn .interval {
   font-size: 0.65rem;
   opacity: 0.7;
 }
 
-/* 已牢记名单：折叠入口 + 展开后的行 */
-.graduated-toggle {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-md);
-  padding: 0;
-  border: none;
-  background: none;
-  font-family: var(--font-cn);
-  font-size: 0.9rem;
-  color: var(--text-secondary);
-  cursor: pointer;
-  text-align: left;
-}
-
-#graduated-panel[hidden] {
-  display: none;
-}
-
-.graduated-empty {
-  font-size: 0.85rem;
-  color: var(--text-muted);
-  padding: var(--spacing-md) 0;
-}
-
-/* 单轮上限的剩余量提示，只在真的装不下时才渲染 */
-.review-cap-notice {
+/* 单轮上限的剩余量提示 + 复习页的「需巩固」提示行：都是只在有内容时才渲染的弱提示 */
+.review-cap-notice,
+.mastered-note {
   margin-top: var(--spacing-sm);
   text-align: center;
   font-size: 0.8rem;
@@ -1760,6 +1747,7 @@
 
 /* 借 .fsrs-btn 的尺寸和按压缩放，配色和选中态另给，避免读成复习评分 */
 .speed-marks .fsrs-btn {
+  padding: 12px 8px;
   font-size: 1rem;
   font-weight: 600;
 }

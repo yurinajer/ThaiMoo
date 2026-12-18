@@ -1,9 +1,22 @@
 import { createElement, escapeHtml, toneTagsHtml } from '../lib/utils';
-import { getAllWords, addWord, deleteWord, deleteWords, updateWord, searchWords, parseCSV, importWords, exportWordsToCSV, downloadCSV, CSV_COLUMNS, type CSVSkip } from '../db/vocabulary';
+import { getAllWords, addWord, deleteWord, deleteWords, updateWord, searchWords, getWordCount, parseCSV, importWords, exportWordsToCSV, downloadCSV, CSV_COLUMNS, type CSVSkip } from '../db/vocabulary';
 import { showSuccess, showError } from '../components/toast';
-import { showWordDetail } from '../components/word-detail';
+import { showWordDetail, masteryBadgeHtml } from '../components/word-detail';
+import {
+  loadMasteries, masteryStatusOf, markMasteredBulk, clearMasteryBulk, toggleMastery,
+  MASTERY_STATUS_LABEL, type MasteryStatus,
+} from '../db/mastery';
 import { TONES, MAX_TONE_SYLLABLES, normalizeToneSeq, toneSeqToStorage, type ToneDef, type ToneId } from '../lib/tones';
-import type { Word } from '../db/index';
+import type { Mastery, Word } from '../db/index';
+
+// 掌握筛选的三个页签。「未标记」不单列：没标过的词本来就在「全部」里，再加一档只是把全库复制一遍。
+// chip 文案取自状态标签真源，不在这儿再写一遍汉字。
+type MasteryFilter = 'all' | 'mastered' | 'needs_reinforcement';
+const MASTERY_FILTERS: { key: MasteryFilter; label: string }[] = [
+  { key: 'all', label: '全部' },
+  { key: 'mastered', label: MASTERY_STATUS_LABEL.mastered },
+  { key: 'needs_reinforcement', label: MASTERY_STATUS_LABEL.needs_reinforcement },
+];
 
 export async function renderVocabularyPage(container: HTMLElement): Promise<void> {
   const header = createElement('div', { className: 'page-header' });
@@ -27,6 +40,12 @@ export async function renderVocabularyPage(container: HTMLElement): Promise<void
     </div>
 
     <div id="bulk-bar"></div>
+
+    <div class="tabs" id="mastery-filters">
+      ${MASTERY_FILTERS.map(f => `
+        <button class="tab${f.key === 'all' ? ' active' : ''}" data-mastery="${f.key}">${f.label} <span class="mastery-tab-count" data-count="${f.key}">0</span></button>
+      `).join('')}
+    </div>
 
     <details class="csv-spec">
       <summary class="csv-spec-title">CSV 自动生成规范<span class="csv-spec-sub">外部 Agent 生成数据时照这份写</span></summary>
@@ -79,6 +98,75 @@ export async function renderVocabularyPage(container: HTMLElement): Promise<void
   let shownWords: Word[] = [];
   const selected = new Set<number>();
 
+  // 掌握状态整表读一次就够：词库几千行时逐词查会打出几千次请求，而筛选和角标都要用它。
+  let masteryMap = new Map<number, Mastery>();
+  let masteryFilter: MasteryFilter = 'all';
+  let totalWordCount = 0;
+
+  const masteryStatus = (word: Word): MasteryStatus => masteryStatusOf(masteryMap, word.id!);
+
+  function filterByMastery(words: Word[]): Word[] {
+    if (masteryFilter === 'all') return words;
+    return words.filter(word => masteryStatus(word) === masteryFilter);
+  }
+
+  // chip 上的人数是全库口径，不跟着搜索词变：否则「已掌握 3」到底是筛出来的还是档案里的一律说不清。
+  function renderMasteryTabs(): void {
+    const counts: Record<MasteryFilter, number> = {
+      all: totalWordCount,
+      mastered: [...masteryMap.values()].filter(row => row.status === 'mastered').length,
+      needs_reinforcement: [...masteryMap.values()].filter(row => row.status === 'needs_reinforcement').length,
+    };
+    content.querySelectorAll('#mastery-filters .tab').forEach(tab => {
+      const key = tab.getAttribute('data-mastery') as MasteryFilter;
+      tab.classList.toggle('active', key === masteryFilter);
+      const slot = tab.querySelector('.mastery-tab-count');
+      if (slot) slot.textContent = String(counts[key] ?? 0);
+    });
+  }
+
+  async function refreshMasteries(): Promise<void> {
+    masteryMap = await loadMasteries();
+    totalWordCount = await getWordCount();
+    renderMasteryTabs();
+  }
+
+  function openWordDetail(word: Word): void {
+    showWordDetail(word, {
+      onEdit: w => showWordFormModal(w, () => loadWords(searchInput.value.trim())),
+      mastery: { status: masteryStatus(word), onToggle: toggleWordMastery },
+    });
+  }
+
+  async function toggleWordMastery(word: Word): Promise<void> {
+    const next = await toggleMastery(word.id!);
+    await refreshMasteries();
+    showSuccess(next === 'learning' ? '已取消掌握标记' : `已标记为${MASTERY_STATUS_LABEL[next]}`);
+    loadWords(searchInput.value.trim());
+    // 抽屉还开着就把按钮换成新状态的文案，否则「取消掌握标记」会留在已经取消的词上。
+    if (document.querySelector('.sheet-overlay')) openWordDetail(word);
+  }
+
+  async function markSelectedMastered(): Promise<void> {
+    const ids = [...selected];
+    if (ids.length === 0) return;
+    const marked = await markMasteredBulk(ids);
+    await refreshMasteries();
+    showSuccess(marked > 0 ? `已标记 ${marked} 个词为已掌握` : '选中的词都已在档案里');
+    loadWords(searchInput.value.trim());
+  }
+
+  async function cancelSelectedMastery(): Promise<void> {
+    const ids = [...selected];
+    if (ids.length === 0) return;
+    // 只删掌握档案，排期一行不动——取消标记不该把复习进度也一起冲掉。
+    if (!confirm(`将取消 ${ids.length} 个词的「已掌握」标记，复习排期不受影响。确定继续？`)) return;
+    await clearMasteryBulk(ids);
+    await refreshMasteries();
+    showSuccess(`已取消 ${ids.length} 个词的掌握标记`);
+    loadWords(searchInput.value.trim());
+  }
+
   function renderBulkBar() {
     if (!managing) {
       bulkBarEl.innerHTML = '';
@@ -90,11 +178,13 @@ export async function renderVocabularyPage(container: HTMLElement): Promise<void
         <span class="bulk-bar-count">已选 ${selected.size} / 当前结果 ${shownWords.length}</span>
         <span class="bulk-bar-actions">
           <button class="btn btn-sm btn-secondary" id="btn-bulk-all">${allChecked ? '取消全选' : '全选结果'}</button>
+          <button class="btn btn-sm btn-success" id="btn-bulk-master" ${selected.size === 0 ? 'disabled' : ''}>标记已掌握</button>
+          <button class="btn btn-sm btn-outline" id="btn-bulk-unmaster" ${selected.size === 0 ? 'disabled' : ''}>取消掌握</button>
           <button class="btn btn-sm btn-danger" id="btn-bulk-del" ${selected.size === 0 ? 'disabled' : ''}>删除选中</button>
           <button class="btn btn-sm btn-outline" id="btn-bulk-exit">退出管理</button>
         </span>
       </div>
-      <p class="bulk-bar-hint">全选只作用于当前搜索或列表结果；换关键词筛选后，之前勾选的词仍保留在已选里。</p>
+      <p class="bulk-bar-hint">全选只作用于当前搜索或列表结果；换关键词筛选后，之前勾选的词仍保留在已选里。掌握标记只记「你认定它已掌握」，不改复习排期。</p>
     `;
 
     bulkBarEl.querySelector('#btn-bulk-all')!.addEventListener('click', () => {
@@ -105,6 +195,8 @@ export async function renderVocabularyPage(container: HTMLElement): Promise<void
       }
       loadWords(searchInput.value.trim());
     });
+    bulkBarEl.querySelector('#btn-bulk-master')!.addEventListener('click', markSelectedMastered);
+    bulkBarEl.querySelector('#btn-bulk-unmaster')!.addEventListener('click', cancelSelectedMastery);
     bulkBarEl.querySelector('#btn-bulk-del')!.addEventListener('click', deleteSelected);
     bulkBarEl.querySelector('#btn-bulk-exit')!.addEventListener('click', () => setManaging(false));
   }
@@ -121,7 +213,7 @@ export async function renderVocabularyPage(container: HTMLElement): Promise<void
     if (ids.length === 0) return;
     // 删除是行级不可逆操作，确认文案必须把连带清掉的东西列全。
     if (!confirm(
-      `将删除 ${ids.length} 个单词，并连带删除它们的复习进度、错题记录、顽固词标记、对比组关联和跟读录音。\n\n` +
+      `将删除 ${ids.length} 个单词，并连带删除它们的复习进度、错题记录、顽固词标记、掌握标记、对比组关联和跟读录音。\n\n` +
       `此操作无法撤销。建议先到「我的」页导出全部数据备份。\n\n确定继续？`
     )) return;
 
@@ -132,14 +224,26 @@ export async function renderVocabularyPage(container: HTMLElement): Promise<void
 
   async function loadWords(query?: string) {
     const words = query ? await searchWords(query) : await getAllWords();
-    shownWords = words;
-    renderWordList(wordListEl, words, () => loadWords(searchInput.value.trim()), {
+    // 搜索和掌握筛选是叠在一起的：先按关键词收窄，再按掌握状态筛。
+    const visible = filterByMastery(words);
+    shownWords = visible;
+    renderWordList(wordListEl, visible, {
       managing,
       selected,
-      onCountChange: renderBulkBar
+      onCountChange: renderBulkBar,
+      masteryStatus,
+      onOpenDetail: openWordDetail,
     });
     renderBulkBar();
   }
+
+  content.querySelectorAll('#mastery-filters .tab').forEach(tab => {
+    tab.addEventListener('click', () => {
+      masteryFilter = tab.getAttribute('data-mastery') as MasteryFilter;
+      renderMasteryTabs();
+      loadWords(searchInput.value.trim());
+    });
+  });
 
   let searchTimer: ReturnType<typeof setTimeout>;
   searchInput.addEventListener('input', () => {
@@ -161,6 +265,7 @@ export async function renderVocabularyPage(container: HTMLElement): Promise<void
     showSuccess('导出成功');
   });
 
+  await refreshMasteries();
   await loadWords();
 
   // Clipboard API 在非安全上下文或被浏览器拒绝时会失败，退回选中文本再复制，
@@ -184,8 +289,13 @@ export async function renderVocabularyPage(container: HTMLElement): Promise<void
 function renderWordList(
   container: HTMLElement,
   words: Word[],
-  onRefresh: () => void,
-  manage: { managing: boolean; selected: Set<number>; onCountChange: () => void }
+  manage: {
+    managing: boolean;
+    selected: Set<number>;
+    onCountChange: () => void;
+    masteryStatus: (word: Word) => MasteryStatus;
+    onOpenDetail: (word: Word) => void;
+  }
 ): void {
   if (words.length === 0) {
     container.innerHTML = manage.managing
@@ -217,6 +327,7 @@ function renderWordList(
           <div style="display:flex; flex-wrap:wrap; gap:4px; margin-top:4px;">
             ${toneTagsHtml(word.toneMark)}
             ${word.pos ? `<span class="tag">${escapeHtml(word.pos)}</span>` : ''}
+            ${masteryBadgeHtml(manage.masteryStatus(word))}
           </div>
         </div>
         ${manage.managing ? '' : `<button class="btn btn-icon word-del-btn" data-id="${word.id}" title="删除" style="color:var(--red-400); font-size:1.2rem;">✕</button>`}
@@ -239,13 +350,11 @@ function renderWordList(
       continue;
     }
 
-    item.addEventListener('click', () => {
-      showWordDetail(word, { onEdit: w => showWordFormModal(w, onRefresh) });
-    });
+    item.addEventListener('click', () => manage.onOpenDetail(word));
 
     item.querySelector('.word-del-btn')!.addEventListener('click', async (e) => {
       e.stopPropagation();
-      if (confirm(`确定删除 "${word.thai}" 吗？它的复习进度、错题记录、对比组关联和跟读录音会一并删除。`)) {
+      if (confirm(`确定删除 "${word.thai}" 吗？它的复习进度、错题记录、掌握标记、对比组关联和跟读录音会一并删除。`)) {
         await deleteWord(word.id!);
         item.remove();
         showSuccess('已删除');

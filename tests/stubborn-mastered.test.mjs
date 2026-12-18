@@ -190,6 +190,8 @@ async function main() {
     }
   }
 
+  // 第 6 节迁移后的排期快照，留给第 7 节比对幂等
+  let migratedReviewSnapshot = null;
   // ---------- 6. 旧版 boolean 数据迁移 ----------
   {
     // 只要求「声明版本已经把 v2 迁移包含进来」：后续再加新表会让 verno 继续上涨，
@@ -278,11 +280,26 @@ async function main() {
     migratedIdb.close();
 
     // 6.3 其他表必须原样保留（toArray 按主键序返回，比较前先统一排序）
+    // reviewStates 除外：v5 会把六档时代遗留行换算成 FSRS 卡片口径，单独断言它「不丢只改口径」。
     for (const [name, rows] of Object.entries(seed)) {
-      if (name === 'stubbornWords') continue;
+      if (name === 'stubbornWords' || name === 'reviewStates') continue;
       const after = await migrated.table(name).toArray();
       check(`迁移不影响 ${name} 表`, json(byPk(after)) === json(byPk(rows)), `迁移后 ${json(byPk(after))}`);
     }
+    const migratedReviews = await migrated.reviewStates.toArray();
+    migratedReviewSnapshot = json(migratedReviews);
+    check('迁移不丢排期行，到期时刻原样',
+      migratedReviews.length === legacyReviewStates.length
+      && migratedReviews[0].nextReview === legacyReviewStates[0].nextReview,
+      `迁移后 ${json(migratedReviews)}`);
+    check('排期行换算成 FSRS 口径：带版本标记，从没评过分的仍是新词',
+      migratedReviews[0].fsrsVer === 2 && migratedReviews[0].state === 0 && migratedReviews[0].reps === 0,
+      `迁移后 ${json(migratedReviews)}`);
+    check('旧 difficulty/stability 不当作 FSRS 参数沿用',
+      migratedReviews[0].stability === 0 && migratedReviews[0].difficulty === 0,
+      `迁移后 ${json(migratedReviews)}`);
+    check('迁移不凭空造掌握档案', (await migrated.masteries.count()) === 0,
+      `实际 ${await migrated.masteries.count()} 行`);
     migrated.close();
   }
 
@@ -291,6 +308,9 @@ async function main() {
     const reopened = new ThaiLearnDB(STUBBORN_LEGACY_DB);
     const rows = await reopened.stubbornWords.toArray();
     check('重复打开不重复改写数据', json(rows.map(r => [r.wordId, r.mastered])) === json([[11, 0], [12, 1], [13, 0], [14, 0], [15, 0]]), `实际 ${json(rows.map(r => [r.wordId, r.mastered]))}`);
+    check('重复打开也不会二次换算排期（已带版本标记的行原样）',
+      json(await reopened.reviewStates.toArray()) === migratedReviewSnapshot,
+      `实际 ${json(await reopened.reviewStates.toArray())} / 首次 ${migratedReviewSnapshot}`);
     reopened.close();
   }
 }
